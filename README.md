@@ -75,30 +75,26 @@ volumes the handler formatted itself).
 ## How this differs from amitools (xdftool / rdbtool)
 
 [amitools](https://github.com/cnvogelg/amitools) is the reference for RDB
-block structures — amidisk's RDB layer is a port of amitools' rdblib.
-Beyond that shared foundation, amidisk adds:
+block structures — amidisk's RDB layer is a port of amitools' rdblib. The two
+overlap on OFS/FFS and PFS3, which both can read, write and format. The table
+lists the differences, as of amitools 0.10.1:
 
 | Capability | amitools | amidisk |
 |---|---|---|
-| **PFS3 write/format** | read-only | native read/write/format |
-| **SFS and NGFS write/format** | not supported | native read/write/format |
+| **SFS\0, SFS\2, NGFS** | not supported | native read/write/format |
 | **RDB rescue** | not available | lost-partition scan + simulated rebuild + commit |
-| **FFS repair** | not available | bitmap rebuild with dry-run simulation |
-| **Safety model** | writes go direct to file | all destructive ops simulate in COW overlay first; `--write` commits verified blocks with backup + read-back compare |
-| **MBR-wrapped RDB** | not detected | auto-detected (PiStorm / Emu68) |
-| **VHD** | HDF/raw only | fixed read/write, dynamic read |
-| **Streaming** | buffers whole files | chunk-based read/write; `cp` never buffers a full file |
-| **Bulk import** | one-file-at-a-time metadata flush | batched bitmap/volume-date commits every 1024 ops |
-| **Archive extraction** | not available | unpacks `.tar`/`.tar.gz`/`.zip`/`.lha`/`.7z`/`.rar` directly into volumes |
+| **Dry run for risky operations** | writes go to the image | `part-del`, `rdb-rebuild` and `repair` simulate in a copy-on-write overlay; `--write` applies them (`rdb-rebuild` saves a backup and reads the blocks back) |
+| **MBR-wrapped RDB** (PiStorm / Emu68) | not detected | auto-detected |
+| **VHD** | not supported | fixed read/write, dynamic read |
+| **Import from archives** | not available | `.tar`/`.tar.gz`/`.zip`/`.lha`/`.7z`/`.rar` straight into a volume |
 | **Incremental sync** | not available | rsync-style `sync` |
-| **C++ engine** | Python only | dual Python + C++20 with functional parity |
-| **Bootblock install** | not available | `bootblock` command + bundled standard bootblocks |
+| **Implementations** | Python | interchangeable Python and C++20 tools: same commands, options, output and exit codes |
 
-amitools has features amidisk does not: **vamos** (run Amiga m68k
-binaries), **hunktool** / **typetool** / **xmstool**, and more mature
-floppy/ADF creation tooling. The two projects are complementary —
-amidisk focuses on filesystem-level read/write/repair/rescue for hard
-disk images, while amitools covers a broader Amiga-development toolchain.
+amitools has features amidisk does not: a fuller **fsck** (amidisk's `repair`
+rebuilds the FFS bitmap only), creating **hard and soft links**, **repack**,
+**defrag** and `pack`/`unpack` between images and host directories, and the
+wider Amiga development toolchain (**vamos**, **hunktool**, **typetool** and
+more). The two projects are complementary.
 
 ## Python vs C++ performance
 
