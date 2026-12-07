@@ -3,7 +3,7 @@
 Python reference implementation of the amidisk toolkit: reliable
 read/write access to Amiga hard-disk images (HDF), VHD images and floppy
 ADFs on modern systems — full RDB partition handling, native OFS/FFS
-read/write for all classic dostypes, native PFS3 and SFS read/write,
+read/write for all classic dostypes, native PFS3, SFS and NGFS read/write,
 filesystem check/repair, and an RDB rescue tool for disks whose partition
 table was overwritten.
 
@@ -89,7 +89,7 @@ with open_image("work.hdf", writable=True) as img:
 Lower layers are importable on their own: `amidisk.blkdev`
 (`ImageFileBlkDev`, `VHDBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`),
 `amidisk.rdb` (`RDisk`, block classes — a port of amitools' rdblib —
-and `rescue`), `amidisk.fs.ffs` / `fs.pfs3` / `fs.sfs`,
+and `rescue`), `amidisk.fs.ffs` / `fs.pfs3` / `fs.sfs` / `fs.ngfs`,
 `amidisk.sync`, `amidisk.tarreader`.
 
 ## Layout
@@ -104,7 +104,8 @@ amidisk_python/
     rdb/rescue.py            lost-partition scanner + RDB rebuilder
     fs/ffs.py                native OFS/FFS engine (read/write/format/check/repair)
     fs/pfs3.py               native PFS3 engine (pfs3aio structures)
-    fs/sfs.py                native SFS engine (AROS SFS structures)
+    fs/sfs.py                native SFS\0 and SFS\2 engine
+    fs/ngfs.py               native NGFS engine
     archives/                tar (native reader) + lha/zip/rar/7z (host-tool delegation)
     sync.py                  rsync-style incremental sync
     tarreader.py             streaming tar reader
@@ -122,7 +123,7 @@ python3 tests/smoke.py
 PYTHONPATH=src python3 -m unittest discover -s tests -t .
 ```
 
-PFS3 unit tests in `tests/pfs3/`, SFS in `tests/sfs/`. hst-imager interop
+PFS3 unit tests in `tests/pfs3/`, SFS in `tests/sfs/`, NGFS in `tests/ngfs/`. hst-imager interop
 tests skip unless the `HST_IMAGER` environment variable points at the binary.
 
 Write tests only ever run on temporary copies. The images in `../../data/`

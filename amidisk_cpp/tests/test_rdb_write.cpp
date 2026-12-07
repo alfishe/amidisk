@@ -72,5 +72,6 @@ TEST_F(RDBWriteTest, AddFilesystem) {
     EXPECT_EQ(content.size(), 2048);
     EXPECT_EQ(content[0], 'A');
     
+    ext.close();  // Windows cannot remove an open file
     fs::remove(out_fs);
 }

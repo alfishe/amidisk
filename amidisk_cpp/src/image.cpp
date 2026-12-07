@@ -2,6 +2,7 @@
 #include "fs/ffs.h"
 #include "fs/pfs3.h"
 #include "fs/sfs.h"
+#include "fs/ngfs.h"
 #include "blkdev/part_blkdev.h"
 #include <algorithm>
 #include <cctype>
@@ -28,7 +29,7 @@ nlohmann::json IdentifyInfo::to_json() const {
 
 std::unique_ptr<Volume> create_engine_for_dostype(
     std::shared_ptr<BlockDevice> bdev, uint32_t dos_type,
-    uint32_t sec_per_blk, uint32_t reserved)
+    uint32_t sec_per_blk, uint32_t reserved, std::optional<DosEnvec> env)
 {
     uint32_t tag3 = dos_type >> 8;
     bool is_pfs3 = (tag3 == 0x504653 || tag3 == 0x504453 ||
@@ -39,7 +40,9 @@ std::unique_ptr<Volume> create_engine_for_dostype(
     if (is_pfs3) {
         return std::make_unique<PFS3Volume>(bdev, sec_per_blk, reserved, dos_type);
     } else if (is_sfs) {
-        return std::make_unique<SFSVolume>(bdev, dos_type);
+        return std::make_unique<SFSVolume>(bdev, dos_type, sec_per_blk, reserved, env);
+    } else if (tag3 == 0x4E4746) {  // NGF\x
+        return std::make_unique<NGFSVolume>(bdev, reserved, env);
     } else {
         return std::make_unique<FFSVolume>(bdev, sec_per_blk, reserved, dos_type);
     }
@@ -284,7 +287,7 @@ std::unique_ptr<Volume> VolumeRef::raw_volume(uint32_t override_dos_type) const 
         uint32_t dt = override_dos_type ? override_dos_type : env.dos_type;
         uint32_t spb = std::max<uint32_t>(env.sec_per_blk, 1);
         uint32_t res = env.reserved;
-        return create_engine_for_dostype(partition_->create_blkdev(), dt, spb, res);
+        return create_engine_for_dostype(partition_->create_blkdev(), dt, spb, res, env);
     }
     // Bare volume: sniff bootblock to pick engine
     uint32_t dt = override_dos_type;
@@ -299,8 +302,9 @@ std::unique_ptr<Volume> VolumeRef::raw_volume(uint32_t override_dos_type) const 
 
 Volume* VolumeRef::mount() {
     if (!vol_) {
-        vol_ = raw_volume(0);
-        vol_->open();
+        auto vol = raw_volume(0);
+        vol->open();  // a volume that failed to open is not kept
+        vol_ = std::move(vol);
     }
     return vol_.get();
 }
@@ -383,6 +387,13 @@ IdentifyInfo identify_volume(std::shared_ptr<BlockDevice> dev, uint32_t dos_type
                 uint16_t version = (b0[12] << 8) | b0[13];
                 guesses.push_back("SFS root block, structure version " + std::to_string(version));
             }
+        }
+
+        // NGFS header block
+        if (m0 == 'N' && m1 == 'G' && m2 == 'F' && m3 == 0) {
+            const bool known = b0.size() >= 24 && std::memcmp(&b0[8], "Amiga Partition:", 16) == 0;
+            guesses.push_back(std::string("NGFS header block (") +
+                              (known ? "Amiga Partition" : "unknown text") + ")");
         }
 
         // CD filesystem markers

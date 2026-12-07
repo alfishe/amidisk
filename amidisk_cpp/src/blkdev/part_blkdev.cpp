@@ -31,14 +31,14 @@ uint64_t PartBlockDevice::size_bytes() const {
 }
 
 void PartBlockDevice::read(uint64_t offset, std::span<uint8_t> buffer) const {
-    if (offset + buffer.size() > size_bytes_) {
+    if (offset > size_bytes_ || buffer.size() > size_bytes_ - offset) {
         throw BlockDeviceError("Read past end of partition");
     }
     base_->read(start_byte_ + offset, buffer);
 }
 
 void PartBlockDevice::write(uint64_t offset, std::span<const uint8_t> buffer) {
-    if (offset + buffer.size() > size_bytes_) {
+    if (offset > size_bytes_ || buffer.size() > size_bytes_ - offset) {
         throw BlockDeviceError("Write past end of partition");
     }
     base_->write(start_byte_ + offset, buffer);

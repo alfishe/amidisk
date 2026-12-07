@@ -2,7 +2,7 @@
 
 Reliable read/write access to Amiga hard-disk images (HDF), VHD images and
 floppy ADFs on modern systems: full RDB partition handling, native OFS/FFS
-read/write for all classic dostypes, native PFS3 and SFS read/write,
+read/write for all classic dostypes, native PFS3, SFS and NGFS read/write,
 filesystem check/repair, and an RDB rescue tool for disks whose partition
 table was overwritten.
 
@@ -30,7 +30,9 @@ Both share the same architecture and on-disk format knowledge, described in
 | FFS DOS\4/\5 (dircache) | Y | Y | dircache chains maintained and verified |
 | FFS DOS\6/\7 (long filenames) | Y | Y | LNFS: 107-char names, overflow comment blocks |
 | PFS3 (PFS\3, PDS\3, AFS\1) | Y | Y | native read/write/format, ported from pfs3aio |
-| SFS (SFS\0) | Y | Y | native read/write/format, ported from AROS SFS / asfs |
+| SFS (SFS\0) | Y | Y | native read/write/format/check, AmigaOS 3 and 4 layout |
+| SFS (SFS\2, AmigaOS 4) | Y | Y | native read/write/format/check; [format notes](doc/sfs2-format.md) |
+| NGFS (NGF\0, AmigaOS 4) | Y | Y | native read/write/format/check, hard and soft links; [format notes](doc/ngfs-format.md) |
 
 All engines support **streaming**: `read_file()` yields chunks and
 `write_file(path, source, size=...)` accepts bytes, file-likes, or chunk
@@ -61,6 +63,15 @@ output). PFS3/SFS mutation batteries assert zero space leak and that
 untouched files stay bit-identical. Caveat: SFS has no second local
 implementation to differential-test against (hst-imager lacks SFS), so
 the final oracle for SFS writes remains a mount under the real handler.
+
+SFS\2 and NGFS were written from the AmigaOS 4 handlers (SmartFilesystem
+1.293, NGFileSystem 54.34). Volumes formatted and filled by amidisk were
+mounted, read and modified by those handlers under emulation, and the
+Python and C++ engines produce byte-identical images for the same
+operations. Not verified on real hardware. Known handler behavior:
+NGFileSystem 54.34, after a remount, zeroes the old bytes of a partly used
+last block when a file is appended to (observed under emulation, also on
+volumes the handler formatted itself).
 
 ## How this differs from amitools (xdftool / rdbtool)
 
@@ -230,7 +241,7 @@ the old RDB area and a read-back compare):
 
 ```sh
 amidisk rdb-scan IMAGE               # find lost partitions (orphaned PART
-                                     # blocks, FFS/PFS3/SFS root anchors)
+                                     # blocks, FFS/PFS3/SFS/NGFS root anchors)
 amidisk rdb-rebuild IMAGE [--deep]   # simulate the rebuilt RDB, mount every
                                      # recovered volume, run checks, list root
                                      # catalogs and fill/free sizes
@@ -253,7 +264,7 @@ simulated result (1.5 KB of changes, nothing written yet):
 dry run complete: all volumes verified in simulation. Use --write to apply.
 ```
 
-PFS3/SFS repair is intentionally not native -- use the original tools
+PFS3/SFS/NGFS repair is intentionally not native -- use the original tools
 (pfsDoctor, SFSsalv); `check` still validates their structures here.
 
 All destructive commands (`repair`, `rdb-rebuild`, `part-del`) default to
@@ -286,7 +297,7 @@ with open_image("work.hdf", writable=True) as img:
 Lower layers are importable on their own: `amidisk.blkdev`
 (`ImageFileBlkDev`, `VHDBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`),
 `amidisk.rdb` (`RDisk`, block classes -- a port of amitools' rdblib --
-and `rescue`), `amidisk.fs.ffs` / `fs.pfs3` / `fs.sfs`.
+and `rescue`), `amidisk.fs.ffs` / `fs.pfs3` / `fs.sfs` / `fs.ngfs`.
 
 ### C++
 
@@ -316,7 +327,7 @@ auto report = vol->check(/*deep=*/true);
 The C++ library (`libamidisk`) is a static library with the same layered
 architecture as Python: `BlockDevice` trait (`ImageFileBlkDev`,
 `VHDBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`, `BulkWriteCache`),
-`RDisk` / `rescue`, and `FFSVolume` / `PFS3Volume` / `SFSVolume` engines
+`RDisk` / `rescue`, and `FFSVolume` / `PFS3Volume` / `SFSVolume` / `NGFSVolume` engines
 all behind a common `Volume` interface.
 
 ## Project layout
@@ -330,7 +341,8 @@ amidisk/
 |   |   |-- rdb/                   RDSK/PART/FSHD/LSEG + rescue
 |   |   |-- fs/ffs.py              native OFS/FFS (read/write/format/check/repair)
 |   |   |-- fs/pfs3.py             native PFS3 (pfs3aio structures)
-|   |   |-- fs/sfs.py              native SFS (AROS SFS structures)
+|   |   |-- fs/sfs.py              native SFS\0 and SFS\2
+|   |   |-- fs/ngfs.py             native NGFS
 |   |   |-- archives/              tar (native) + lha/zip/rar/7z (host-tool delegation)
 |   |   |-- sync.py                rsync-style incremental sync
 |   |   |-- image.py               DiskImage facade: detection, volume dispatch
@@ -343,13 +355,14 @@ amidisk/
 |   |-- src/
 |   |   |-- blkdev/                BlockDevice, image_file, vhd, part_blkdev, overlay, bulk_cache
 |   |   |-- rdb/                   blocks, rdisk, rescue
-|   |   |-- fs/                    ffs, pfs3, sfs, volume.h (common interface), util
+|   |   |-- fs/                    ffs, pfs3, sfs, ngfs, volume.h (common interface), util
 |   |   |-- archives/              tar (native) + lha/zip/rar/7z (host-tool delegation)
 |   |   |-- image.cpp/h            DiskImage facade
 |   |   |-- safety.cpp/h           overlay simulate/verify/commit workflow
 |   |   |-- cli_util.cpp/h         human_size, parse_size, truncate_name, progress
 |   |   |-- output.cpp/h           formatted output helpers
 |   |   `-- main.cpp               amidisk CLI (uses CLI11)
+|   |-- fuzz/                      fuzzers for volumes, images and archives
 |   `-- tests/                     GoogleTest suite
 |
 |-- data/
@@ -377,8 +390,8 @@ cd amidisk_cpp && cmake --build build && ctest --test-dir build --output-on-fail
 ```
 
 The C++ test suite (GoogleTest) covers: block devices, RDB read/write,
-FFS read/modify/format/check, PFS3 read/write, SFS read/write, RDB
-rescue, archive extraction, bitmap flushing, and performance features.
+FFS read/modify/format/check, PFS3 read/write, SFS and NGFS
+(including parity with the Python engines), RDB rescue, archive extraction, bitmap flushing, and performance features.
 
 Write tests only ever run on temporary copies. The images in `data/`
 are never modified by the test suite or by read-only CLI commands.

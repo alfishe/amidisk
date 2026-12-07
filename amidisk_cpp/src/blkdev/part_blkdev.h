@@ -18,6 +18,7 @@ public:
     void flush() override;
     void close() override;
 
+    uint64_t start_byte() const override { return base_->start_byte() + start_byte_; }
     DeviceKind kind() const override { return base_->kind(); }
     bool is_read_only() const override { return base_->is_read_only(); }
 

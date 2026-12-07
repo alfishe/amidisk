@@ -88,6 +88,7 @@ private:
     std::vector<std::unique_ptr<FileSystem>> filesystems_;
 
     void scan();
+    std::vector<bool> rdb_area_map() const;
     uint64_t allocate_block();
 };
 

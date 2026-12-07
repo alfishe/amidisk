@@ -1,1909 +1,1589 @@
 #include "sfs.h"
-#include "../rdb/blocks.h"
-#include "util.h"
-#include "../blkdev/blkdev.h"
-#include <cstring>
-#include <optional>
-#include <stdexcept>
-#include <iostream>
+
+#include <algorithm>
 #include <unordered_set>
+
+#include "util.h"
 
 namespace amidisk {
 
-constexpr uint32_t ROOT_ID = 0x53465300;         // 'SFS\0'
-constexpr uint32_t OBJC_ID = 0x4F424A43;         // 'OBJC'
-constexpr uint32_t BNDC_ID = 0x424E4443;         // 'BNDC'
+using meta::be16;
+using meta::be32;
+using meta::be64;
+using meta::put16;
+using meta::put32;
+using meta::put64;
 
-constexpr uint8_t OTYPE_DIR = 128;
-constexpr uint8_t OTYPE_LINK = 64;
-constexpr uint8_t OTYPE_HARDLINK = 32;
+namespace {
 
-constexpr int MAX_CHAIN = 1000000;
+constexpr uint32_t DOSTYPE_SFS0 = 0x53465300;
+constexpr uint32_t DOSTYPE_SFS2 = 0x53465302;
 
+constexpr uint32_t OBJC_ID = 0x4F424A43;
+constexpr uint32_t BNDC_ID = 0x424E4443;
+constexpr uint32_t HTAB_ID = 0x48544142;
+constexpr uint32_t SLNK_ID = 0x534C4E4B;
+constexpr uint32_t ADMC_ID = 0x41444D43;
+constexpr uint32_t NODC_ID = 0x4E444320;
+constexpr uint32_t BTMP_ID = 0x42544D50;
+constexpr uint32_t TROK_ID = 0x54524F4B;
+constexpr uint32_t TRFA_ID = 0x54524641;
+constexpr uint32_t TRST_ID = 0x54525354;
 
+constexpr uint8_t OTYPE_HIDDEN = 0x01;
+constexpr uint8_t OTYPE_UNDELETABLE = 0x02;
+constexpr uint8_t OTYPE_QUICKDIR = 0x04;
+constexpr uint8_t OTYPE_HARDLINK = 0x20;
+constexpr uint8_t OTYPE_LINK = 0x40;
+constexpr uint8_t OTYPE_DIR = 0x80;
 
-static uint16_t sfs_hash(const std::string& name, bool case_sensitive) {
-    std::string base = name;
-    size_t pos = base.find('/');
-    if (pos != std::string::npos) base = base.substr(0, pos);
-    
-    uint32_t h = base.length();
-    for (char c : base) {
-        uint8_t uc = static_cast<uint8_t>(c);
-        if (!case_sensitive) {
-            if ((uc >= 0x61 && uc <= 0x7A) || (uc >= 0xE0 && uc <= 0xFE && uc != 0xF7)) {
-                uc -= 32;
-            }
-        }
-        h = (h * 13 + uc) & 0xFFFF;
-    }
-    return h;
+constexpr uint8_t ROOTBITS_CASESENSITIVE = 0x80;
+constexpr uint8_t ROOTBITS_RECYCLED = 0x40;
+
+constexpr uint32_t ROOTNODE = 1;
+constexpr uint32_t RECYCLEDNODE = 2;
+constexpr uint32_t RESERVED_NODE = 0xFFFFFFFF;
+
+constexpr uint32_t ROOTINFO_SIZE = 36;
+constexpr uint32_t OBJC_FIRST = 24;
+constexpr uint32_t ADMIN_AREA = 32;
+constexpr uint32_t DATA_RESERVE = 8;
+constexpr uint32_t MAX_NAME = 107;
+constexpr uint32_t MAX_COMMENT = 79;
+constexpr int MAX_DEPTH = 512;  // directory nesting accepted by recursive delete
+
+std::string hex(uint32_t v) {
+    static const char* digits = "0123456789abcdef";
+    std::string s = "0x";
+    for (int shift = 28; shift >= 0; shift -= 4) s += digits[(v >> shift) & 15];
+    return s;
 }
 
-static std::vector<std::string> split_path(const std::string& path) {
-    std::vector<std::string> parts;
-    size_t start = 0;
-    while (start < path.length()) {
-        size_t end = path.find('/', start);
-        if (end == std::string::npos) end = path.length();
-        if (end > start) parts.push_back(path.substr(start, end - start));
-        start = end + 1;
-    }
-    return parts;
-}
-
-std::chrono::system_clock::time_point SFSEntry::mtime() const {
-    auto epoch = std::chrono::system_clock::time_point(
-        std::chrono::duration_cast<std::chrono::system_clock::duration>(
-            std::chrono::seconds(252460800) // Jan 1 1978
-        )
-    );
-    return epoch + std::chrono::seconds(secs);
-}
+}  // namespace
 
 std::string SFSEntry::type_str() const {
-    if (is_dir()) return "dir";
-    if (is_link()) return is_hardlink() ? "hardlink" : "softlink";
-    return "file";
+    if (bits & OTYPE_LINK) return (bits & OTYPE_HARDLINK) ? "hardlink" : "softlink";
+    return (bits & OTYPE_DIR) ? "dir" : "file";
 }
 
-std::string SFSEntry::protect_str() const {
-    return amidisk::protect_to_str(protect ^ 0x0F);
-}
-
-SFSVolume::SFSVolume(std::shared_ptr<BlockDevice> blkdev, uint32_t dos_type)
-    : blkdev_(blkdev), dos_type_(dos_type), read_only_(true) {
-    bs_ = blkdev->sector_size();
-}
-
-std::vector<uint8_t> SFSVolume::read_block(uint32_t blocknr, uint32_t count) {
-    if (total_ > 0 && blocknr + count > total_) throw SFSError("SFS block out of volume");
-    std::vector<uint8_t> data(count * spb_ * blkdev_->sector_size());
-    blkdev_->read((uint64_t)blocknr * spb_ * blkdev_->sector_size(), data);
-    return data;
-}
-
-bool SFSVolume::checksum_ok(const std::vector<uint8_t>& raw) {
-    uint32_t s = 0;
-    for (size_t i = 0; i < raw.size(); i += 4) {
-        s += (raw[i] << 24) | (raw[i+1] << 16) | (raw[i+2] << 8) | raw[i+3];
+SFSVolume::Variant SFSVolume::variant_for(uint32_t dos_type) {
+    Variant v;
+    if (dos_type == DOSTYPE_SFS2) {
+        v.v2 = true;
+        v.root_id = DOSTYPE_SFS2;
+        v.version = 4;
+        v.k = 2;
+        v.hdr = 27;
+        v.date_off = 22;
+        v.bits_off = 26;
+        v.leaf_size = 16;
+        v.max_extent = 0x7FFFFFFF;
+        v.max_file = (1ULL << 48) - 1;
     }
-    return s == 0xFFFFFFFF;
+    return v;
 }
 
-std::vector<uint8_t> SFSVolume::read_checked(uint32_t blocknr, uint32_t want_id) {
-    auto raw = read_block(blocknr);
-    uint32_t bid = (raw[0] << 24) | (raw[1] << 16) | (raw[2] << 8) | raw[3];
-    if (bid != want_id) throw SFSError("SFS block ID mismatch");
-    if (!checksum_ok(raw)) throw SFSError("SFS block checksum invalid");
-    uint32_t own = (raw[8] << 24) | (raw[9] << 16) | (raw[10] << 8) | raw[11];
-    if (own != blocknr) throw SFSError("SFS block ownblock mismatch");
+SFSVolume::SFSVolume(std::shared_ptr<BlockDevice> blkdev, uint32_t dos_type, uint32_t sec_per_blk,
+                     uint32_t reserved, std::optional<DosEnvec> env)
+    : blkdev_(std::move(blkdev)),
+      dos_type_(dos_type),
+      env_(env),
+      format_spb_(std::max<uint32_t>(1, sec_per_blk)),
+      reserved_start_(std::max<uint32_t>(1, reserved)),
+      reserved_end_(std::max<uint32_t>(1, env ? env->pre_alloc : 0)),
+      v_(variant_for(dos_type)) {}
+
+uint32_t SFSVolume::node_shift() const {
+    if (v_.v2) return 1;
+    uint32_t log = 0;
+    while ((1u << (log + 1)) <= bs_) ++log;
+    return log - 5;
+}
+
+int64_t SFSVolume::now() const { return fixed_time_ >= 0 ? fixed_time_ : meta::amiga_now(); }
+
+void SFSVolume::reset_state() {
+    cache_.clear();
+    names_.clear();
+    frees_.clear();
+    replay_.clear();
+    rover_ = 0;
+}
+
+// ===================================================================== blocks
+SFSVolume::Buf SFSVolume::read_raw(uint32_t blk, uint32_t count) {
+    if (uint64_t(blk) + count > total_) throw SFSError("SFS block " + std::to_string(blk) + " out of volume");
+    Buf out(size_t(count) * bs_);
+    blkdev_->read(uint64_t(blk) * bs_, out);
+    return out;
+}
+
+void SFSVolume::write_raw(uint32_t blk, std::span<const uint8_t> data) {
+    if (uint64_t(blk) * bs_ + data.size() > uint64_t(total_) * bs_)
+        throw SFSError("SFS write outside the volume at block " + std::to_string(blk));
+    blkdev_->write(uint64_t(blk) * bs_, data);
+}
+
+bool SFSVolume::checksum_ok(const Buf& raw) const {
+    return uint32_t(meta::long_sum(raw.data(), raw.size()) + v_.k) == 0;
+}
+
+void SFSVolume::seal(Buf& raw) const {
+    put32(raw, 4, 0);
+    put32(raw, 4, 0u - (v_.k + meta::long_sum(raw.data(), raw.size())));
+}
+
+void SFSVolume::validate(const Buf& raw, uint32_t blk, uint32_t id) const {
+    if (be32(raw, 0) != id)
+        throw SFSError("SFS block " + std::to_string(blk) + " has id " + hex(be32(raw, 0)) +
+                       ", expected " + hex(id));
+    if (!checksum_ok(raw)) throw SFSError("SFS block " + std::to_string(blk) + " checksum invalid");
+    if (be32(raw, 8) != blk)
+        throw SFSError("SFS block " + std::to_string(blk) + " ownblock mismatch (" +
+                       std::to_string(be32(raw, 8)) + ")");
+}
+
+SFSVolume::Block SFSVolume::get(uint32_t blk, uint32_t id) {
+    Block raw = cache_.find(blk);
+    if (!raw) {
+        auto it = replay_.find(blk);
+        if (it != replay_.end()) {
+            raw = std::make_shared<Buf>(it->second);
+        } else {
+            raw = std::make_shared<Buf>(read_raw(blk));
+            validate(*raw, blk, id);
+        }
+        cache_.insert(blk, raw);
+    }
+    if (be32(*raw, 0) != id)
+        throw SFSError("SFS block " + std::to_string(blk) + " has id " + hex(be32(*raw, 0)) +
+                       ", expected " + hex(id));
     return raw;
 }
 
-void SFSVolume::open() {
-    std::vector<uint8_t> raw(blkdev_->sector_size());
-    blkdev_->read(0, raw);
-    uint32_t bid = (raw[0] << 24) | (raw[1] << 16) | (raw[2] << 8) | raw[3];
-    if (bid != ROOT_ID) throw SFSError("no SFS root block");
-    
-    uint16_t version = (raw[12] << 8) | raw[13];
-    if (version != 3) throw SFSError("unsupported SFS structure version");
-    
-    datecreated_ = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-    root_bits_ = raw[20];
-    
-    totalblocks_ = (raw[48] << 24) | (raw[49] << 16) | (raw[50] << 8) | raw[51];
-    blocksize_ = (raw[52] << 24) | (raw[53] << 16) | (raw[54] << 8) | raw[55];
-    
-    bitmapbase_ = (raw[96] << 24) | (raw[97] << 16) | (raw[98] << 8) | raw[99];
-    adminspacecontainer_ = (raw[100] << 24) | (raw[101] << 16) | (raw[102] << 8) | raw[103];
-    rootobjectcontainer_ = (raw[104] << 24) | (raw[105] << 16) | (raw[106] << 8) | raw[107];
-    extentbnoderoot_ = (raw[108] << 24) | (raw[109] << 16) | (raw[110] << 8) | raw[111];
-    objectnoderoot_ = (raw[112] << 24) | (raw[113] << 16) | (raw[114] << 8) | raw[115];
-    
-    if (blocksize_ % blkdev_->sector_size() != 0) throw SFSError("SFS blocksize not multiple of sector");
-    spb_ = blocksize_ / blkdev_->sector_size();
-    bs_ = blocksize_;
-    total_ = totalblocks_;
-    if (total_ * spb_ > blkdev_->num_blocks()) {
-        total_ = blkdev_->num_blocks() / spb_;
+SFSVolume::Block SFSVolume::mod(uint32_t blk, uint32_t id) {
+    get(blk, id);
+    cache_.remember(blk);
+    cache_.mark_dirty(blk);
+    return get(blk, id);
+}
+
+SFSVolume::Block SFSVolume::fresh(uint32_t blk, uint32_t id) {
+    Block raw = cache_.fresh(blk, bs_);
+    put32(*raw, 0, id);
+    put32(*raw, 8, blk);
+    return raw;
+}
+
+void SFSVolume::commit() {
+    for (uint64_t blk : cache_.dirty()) {
+        Block raw = cache_.find(blk);
+        if (!raw) throw SFSError("lost a modified block");
+        seal(*raw);
+        write_raw(uint32_t(blk), *raw);
     }
-    
-    raw = read_checked(0, ROOT_ID);
-    case_sensitive_ = (root_bits_ & 128) != 0;
-    
-    auto cont = read_checked(rootobjectcontainer_, OBJC_ID);
-    root_obj_ = parse_object(cont, 24, rootobjectcontainer_);
-    label_ = root_obj_.name_str();
-    
-    uint32_t free_off = bs_ - 36 + 8;
-    freeblocks_ = (cont[free_off] << 24) | (cont[free_off+1] << 16) | (cont[free_off+2] << 8) | cont[free_off+3];
+    cache_.clean();
+    blkdev_->flush();
+}
+
+// =============================================================== transactions
+void SFSVolume::require_writable() const {
+    if (blkdev_->is_read_only()) throw SFSError("SFS volume is read-only");
+    if (!total_) throw SFSError("SFS volume is not open");
+}
+
+void SFSVolume::operation(const std::function<void()>& body) {
+    require_writable();
+    if (cache_.active()) {
+        body();
+        return;
+    }
+    if (!replay_.empty()) apply_replay();
+    cache_.begin();
+    frees_.clear();
+    const uint32_t saved_free = freeblocks_, saved_dblocks = deletedblocks_,
+                   saved_dfiles = deletedfiles_;
+    try {
+        body();
+        for (const Run& r : frees_) mark(r.start, r.count, true);
+        write_rootinfo();
+    } catch (...) {
+        cache_.rollback();
+        freeblocks_ = saved_free;
+        deletedblocks_ = saved_dblocks;
+        deletedfiles_ = saved_dfiles;
+        names_.clear();
+        throw;
+    }
+    cache_.end();
+    commit();
+}
+
+void SFSVolume::write_rootinfo() {
+    Block raw = get(rootobjectcontainer_, OBJC_ID);
+    const uint32_t off = bs_ - ROOTINFO_SIZE;
+    if (be32(*raw, off) == deletedblocks_ && be32(*raw, off + 4) == deletedfiles_ &&
+        be32(*raw, off + 8) == freeblocks_)
+        return;
+    raw = mod(rootobjectcontainer_, OBJC_ID);
+    put32(*raw, off, deletedblocks_);
+    put32(*raw, off + 4, deletedfiles_);
+    put32(*raw, off + 8, freeblocks_);
+}
+
+void SFSVolume::load_transaction() {
+    const uint32_t marker = rootobjectcontainer_ + 2;
+    Buf raw = read_raw(marker);
+    const uint32_t ident = be32(raw, 0);
+    if (ident != TRFA_ID && ident != TRST_ID) return;
+    validate(raw, marker, ident);
+    uint32_t blk = ident == TRFA_ID ? be32(raw, 12) : marker;
+    Buf stream;
+    std::unordered_set<uint32_t> seen;
+    while (blk) {
+        if (!seen.insert(blk).second) throw SFSError("cyclic SFS transaction chain");
+        Buf part = read_raw(blk);
+        validate(part, blk, TRST_ID);
+        stream.insert(stream.end(), part.begin() + 16, part.end());
+        blk = be32(part, 12);
+    }
+    size_t pos = 0;
+    while (pos + 7 <= stream.size()) {
+        const uint32_t length = be16(stream, pos);
+        const uint32_t target = be32(stream, pos + 2);
+        const uint8_t flags = stream[pos + 6];
+        if (!length) {
+            if (flags == 2 && target) {  // freed block
+                pos += 8;
+                continue;
+            }
+            break;
+        }
+        const size_t avail = std::min<size_t>(length, stream.size() - pos - 7);
+        Buf buf;
+        if (flags & 1) {
+            buf.assign(bs_, 0);
+        } else {
+            auto it = replay_.find(target);
+            buf = it != replay_.end() ? it->second : read_raw(target);
+        }
+        apply_diff(buf, std::span<const uint8_t>(stream.data() + pos + 7, avail));
+        if (target >= total_) throw SFSError("SFS transaction targets a block outside the volume");
+        replay_[target] = std::move(buf);
+        pos += (length | 1) + 7;
+    }
+}
+
+void SFSVolume::apply_diff(Buf& buf, std::span<const uint8_t> diff) const {
+    size_t i = 0, off = 0;
+    while (i < diff.size() && off < bs_) {
+        const uint8_t op = diff[i] >> 6;
+        const size_t n = (diff[i] & 0x3F) + 1;
+        ++i;
+        const size_t size = std::min<size_t>(4 * n, bs_ - off);
+        if (op == 0) {
+            meta::clear_range(buf, off, size);
+        } else if (op == 2) {
+            std::fill_n(buf.begin() + off, size, uint8_t(0xFF));
+        } else if (op == 3) {
+            const size_t have = i < diff.size() ? std::min(size, diff.size() - i) : 0;
+            meta::put_bytes(buf, off, diff.data() + i, have);
+            i += size;
+        }
+        off += size;
+    }
+}
+
+void SFSVolume::apply_replay() {
+    for (const auto& [blk, data] : replay_) write_raw(blk, data);
+    blkdev_->flush();
+    const uint32_t marker = rootobjectcontainer_ + 2;
+    Buf raw(bs_, 0);
+    put32(raw, 0, TROK_ID);
+    put32(raw, 8, marker);
+    seal(raw);
+    write_raw(marker, raw);
+    blkdev_->flush();
+    replay_.clear();
+    cache_.clear();
+}
+
+// ====================================================================== mount
+void SFSVolume::open() {
+    reset_state();
+    total_ = 0;
+    const uint32_t sector = blkdev_->sector_size();
+    Buf head(sector);
+    blkdev_->read(0, head);
+    const uint32_t ident = be32(head, 0);
+    if (ident != DOSTYPE_SFS0 && ident != DOSTYPE_SFS2)
+        throw SFSError("no SFS root block (id " + hex(ident) + ")");
+    v_ = variant_for(ident);
+    if (be16(head, 12) != v_.version)
+        throw SFSError("unsupported SFS structure version " + std::to_string(be16(head, 12)));
+    const uint32_t total = be32(head, 48), bs = be32(head, 52);
+    if (bs < 512 || bs > 65536 || (bs & (bs - 1)) || bs % sector)
+        throw SFSError("invalid SFS block size " + std::to_string(bs));
+    bs_ = bs;
+    spb_ = bs / sector;
+    if (total < 40 || uint64_t(total) * spb_ > blkdev_->num_blocks())
+        throw SFSError("SFS volume of " + std::to_string(total) + " blocks does not fit the device");
+    total_ = total;
+    try {
+        Buf root = read_raw(0);
+        validate(root, 0, ident);
+        datecreated_ = be32(root, 16);
+        case_sensitive_ = (root[20] & ROOTBITS_CASESENSITIVE) != 0;
+        firstbyte_ = be64(root, 32);
+        lastbyte_ = be64(root, 40);
+        bitmapbase_ = be32(root, 96);
+        adminspacecontainer_ = be32(root, 100);
+        rootobjectcontainer_ = be32(root, 104);
+        extentbnoderoot_ = be32(root, 108);
+        objectnoderoot_ = be32(root, 112);
+        load_transaction();
+        Block cont = get(rootobjectcontainer_, OBJC_ID);
+        deletedblocks_ = be32(*cont, bs_ - ROOTINFO_SIZE);
+        deletedfiles_ = be32(*cont, bs_ - ROOTINFO_SIZE + 4);
+        freeblocks_ = be32(*cont, bs_ - ROOTINFO_SIZE + 8);
+        label_ = root_entry().name;
+    } catch (...) {
+        total_ = 0;
+        throw;
+    }
+    read_only_ = blkdev_->is_read_only();
+}
+
+SFSEntry SFSVolume::root_entry() {
+    auto all = records(rootobjectcontainer_);
+    if (all.empty()) throw SFSError("SFS root object is missing");
+    return all.front().entry;
 }
 
 std::string SFSVolume::dos_type_str() const {
-    return dos_type_to_str(dos_type_ ? dos_type_ : 0x53465300);
-}
-
-
-void SFSVolume::require_writable() const {
-    if (read_only_) throw SFSError("SFS volume is read-only");
-}
-
-void SFSVolume::write_block(uint32_t blocknr, std::vector<uint8_t>& raw) {
-    if (raw.size() != bs_) throw SFSError("Invalid block size in write_block");
-    if (blocknr >= total_) throw SFSError("Write block out of bounds");
-    
-    // Check if the first 4 bytes indicate a known metadata block type (id_val is not 0)
-    uint32_t id_val = (raw[0] << 24) | (raw[1] << 16) | (raw[2] << 8) | raw[3];
-    if (id_val != 0) {
-        // Set checksum to 0
-        raw[4] = 0; raw[5] = 0; raw[6] = 0; raw[7] = 0;
-        uint32_t c = 0;
-        for (size_t i = 0; i < raw.size() / 4; ++i) {
-            uint32_t v = (raw[i*4] << 24) | (raw[i*4+1] << 16) | (raw[i*4+2] << 8) | raw[i*4+3];
-            c += v;
-        }
-        uint32_t chk = 0xFFFFFFFF - c;
-        raw[4] = (chk >> 24) & 0xFF;
-        raw[5] = (chk >> 16) & 0xFF;
-        raw[6] = (chk >> 8) & 0xFF;
-        raw[7] = chk & 0xFF;
-    }
-    blkdev_->write(blocknr * spb_ * blkdev_->sector_size(), raw);
-}
-
-void SFSVolume::fix_checksum(std::vector<uint8_t>& raw, uint32_t id_val, uint32_t blocknr) {
-    if (raw.size() < 12) throw SFSError("Block too small for checksum");
-    raw[0] = (id_val >> 24) & 0xFF;
-    raw[1] = (id_val >> 16) & 0xFF;
-    raw[2] = (id_val >> 8) & 0xFF;
-    raw[3] = id_val & 0xFF;
-    
-    raw[4] = 0; raw[5] = 0; raw[6] = 0; raw[7] = 0;
-    
-    raw[8] = (blocknr >> 24) & 0xFF;
-    raw[9] = (blocknr >> 16) & 0xFF;
-    raw[10] = (blocknr >> 8) & 0xFF;
-    raw[11] = blocknr & 0xFF;
-    
-    uint32_t s = 0;
-    for (size_t i = 0; i < raw.size() / 4; ++i) {
-        uint32_t v = (raw[i*4] << 24) | (raw[i*4+1] << 16) | (raw[i*4+2] << 8) | raw[i*4+3];
-        s += v;
-    }
-    uint32_t chk = 0xFFFFFFFF - s;
-    raw[4] = (chk >> 24) & 0xFF;
-    raw[5] = (chk >> 16) & 0xFF;
-    raw[6] = (chk >> 8) & 0xFF;
-    raw[7] = chk & 0xFF;
-}
-
-void SFSVolume::touch_volume() {
-    uint32_t timestamp = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()
-    ).count() - 252460800;
-    
-    auto raw = read_block(0);
-    raw[16] = (timestamp >> 24) & 0xFF;
-    raw[17] = (timestamp >> 16) & 0xFF;
-    raw[18] = (timestamp >> 8) & 0xFF;
-    raw[19] = timestamp & 0xFF;
-    write_block(0, raw);
-    
-    auto raw2 = read_block(totalblocks_ - 1);
-    raw2[16] = (timestamp >> 24) & 0xFF;
-    raw2[17] = (timestamp >> 16) & 0xFF;
-    raw2[18] = (timestamp >> 8) & 0xFF;
-    raw2[19] = timestamp & 0xFF;
-    write_block(totalblocks_ - 1, raw2);
-}
-
-void SFSVolume::mark_space(uint32_t start, uint32_t count, bool free) {
-    uint32_t bits_per_block = (bs_ - 12) * 8;
-    
-    uint32_t blk = start;
-    uint32_t remaining = count;
-    
-    while (remaining > 0) {
-        uint32_t bitmap_idx = blk / bits_per_block;
-        uint32_t bit_offset = blk % bits_per_block;
-        
-        uint32_t bblock = bitmapbase_ + bitmap_idx;
-        auto raw = read_block(bblock);
-        
-        while (remaining > 0 && bit_offset < bits_per_block) {
-            if (bit_offset % 8 == 0 && remaining >= 8) {
-                uint32_t nbytes = std::min<uint32_t>(remaining, bits_per_block - bit_offset) / 8;
-                if (nbytes > 0) {
-                    uint32_t o = 12 + bit_offset / 8;
-                    for (uint32_t i = 0; i < nbytes; ++i) {
-                        raw[o + i] = free ? 0xFF : 0x00;
-                    }
-                    blk += nbytes * 8;
-                    remaining -= nbytes * 8;
-                    bit_offset += nbytes * 8;
-                    continue;
-                }
-            }
-            
-            uint32_t word_idx = bit_offset / 32;
-            uint32_t bit_in_word = bit_offset % 32;
-            
-            uint32_t offset = 12 + word_idx * 4;
-            uint32_t w = (raw[offset] << 24) | (raw[offset+1] << 16) | (raw[offset+2] << 8) | raw[offset+3];
-            
-            if (free) {
-                w |= (1 << (31 - bit_in_word));
-            } else {
-                w &= ~(1 << (31 - bit_in_word));
-            }
-            
-            raw[offset] = (w >> 24) & 0xFF;
-            raw[offset+1] = (w >> 16) & 0xFF;
-            raw[offset+2] = (w >> 8) & 0xFF;
-            raw[offset+3] = w & 0xFF;
-            
-            blk++;
-            remaining--;
-            bit_offset++;
-        }
-        write_block(bblock, raw);
-    }
-}
-
-std::vector<std::pair<uint32_t, uint32_t>> SFSVolume::alloc_contiguous_blocks(uint32_t count) {
-    if (count > freeblocks_) throw SFSError("disk full");
-    
-    uint32_t bits_per_block = (bs_ - 12) * 8;
-    uint32_t words_per_block = (bs_ - 12) / 4;
-    uint32_t blocks_bitmap = (total_ + bits_per_block - 1) / bits_per_block;
-    
-    int64_t cur_start = -1;
-    uint32_t cur_count = 0;
-    
-    for (uint32_t bitmap_idx = 0; bitmap_idx < blocks_bitmap; ++bitmap_idx) {
-        auto raw = read_block(bitmapbase_ + bitmap_idx);
-        for (uint32_t word_idx = 0; word_idx < words_per_block; ++word_idx) {
-            uint32_t offset = 12 + word_idx * 4;
-            uint32_t w = (raw[offset] << 24) | (raw[offset+1] << 16) | (raw[offset+2] << 8) | raw[offset+3];
-            if (w == 0) {
-                cur_count = 0;
-                cur_start = -1;
-                continue;
-            }
-            
-            for (int bit_in_word = 0; bit_in_word < 32; ++bit_in_word) {
-                uint32_t blk = bitmap_idx * bits_per_block + word_idx * 32 + bit_in_word;
-                if (blk >= total_) break;
-                
-                bool is_free = (w & (1 << (31 - bit_in_word))) != 0;
-                if (is_free) {
-                    if (cur_count == 0) cur_start = blk;
-                    cur_count++;
-                    if (cur_count == count) {
-                        mark_space(cur_start, count, false);
-                        freeblocks_ -= count;
-                        return {{cur_start, count}};
-                    }
-                } else {
-                    cur_count = 0;
-                    cur_start = -1;
-                }
-            }
-        }
-    }
-    throw SFSError("disk full or heavily fragmented");
-}
-
-std::vector<std::pair<uint32_t, uint32_t>> SFSVolume::alloc_blocks(uint32_t count) {
-    if (count > freeblocks_) throw SFSError("disk full");
-    
-    std::vector<std::pair<uint32_t, uint32_t>> chunks;
-    uint32_t needed = count;
-    uint32_t bits_per_block = (bs_ - 12) * 8;
-    uint32_t words_per_block = (bs_ - 12) / 4;
-    uint32_t blocks_bitmap = (total_ + bits_per_block - 1) / bits_per_block;
-    
-    int64_t cur_start = -1;
-    uint32_t cur_count = 0;
-    
-    for (uint32_t bitmap_idx = 0; bitmap_idx < blocks_bitmap; ++bitmap_idx) {
-        if (needed == 0) break;
-        if (bitmap_idx == 0 && cur_count > 0) {
-            chunks.push_back({cur_start, cur_count});
-            needed -= cur_count;
-            if (needed == 0) break;
-            cur_count = 0;
-            cur_start = -1;
-        }
-        auto raw = read_block(bitmapbase_ + bitmap_idx);
-        for (uint32_t word_idx = 0; word_idx < words_per_block; ++word_idx) {
-            if (needed == 0) break;
-            uint32_t offset = 12 + word_idx * 4;
-            uint32_t w = (raw[offset] << 24) | (raw[offset+1] << 16) | (raw[offset+2] << 8) | raw[offset+3];
-            
-            for (int bit_in_word = 0; bit_in_word < 32; ++bit_in_word) {
-                uint32_t blk = bitmap_idx * bits_per_block + word_idx * 32 + bit_in_word;
-                if (blk >= total_) break;
-                
-                bool is_free = (w & (1 << (31 - bit_in_word))) != 0;
-                if (is_free) {
-                    if (cur_count == 0) cur_start = blk;
-                    cur_count++;
-                    if (cur_count == needed) {
-                        chunks.push_back({cur_start, cur_count});
-                        needed -= cur_count;
-                        break;
-                    }
-                } else {
-                    if (cur_count > 0) {
-                        chunks.push_back({cur_start, cur_count});
-                        needed -= cur_count;
-                        cur_count = 0;
-                        cur_start = -1;
-                        if (needed == 0) break;
-                    }
-                }
-            }
-        }
-    }
-    
-    if (cur_count > 0 && needed > 0) {
-        chunks.push_back({cur_start, cur_count});
-        needed -= cur_count;
-    }
-    
-    if (needed > 0) throw SFSError("allocation failed internally");
-    
-    for (const auto& chunk : chunks) {
-        mark_space(chunk.first, chunk.second, false);
-    }
-    freeblocks_ -= count;
-    return chunks;
-}
-
-uint32_t SFSVolume::alloc_adminspace() {
-    uint32_t admin_block = adminspacecontainer_;
-    uint32_t adminspaces = (bs_ - 24) / 8;
-    
-    while (admin_block != 0) {
-        auto raw = read_block(admin_block);
-        for (uint32_t i = 0; i < adminspaces; ++i) {
-            uint32_t offset = 24 + i * 8;
-            uint32_t space = (raw[offset] << 24) | (raw[offset+1] << 16) | (raw[offset+2] << 8) | raw[offset+3];
-            uint32_t bits = (raw[offset+4] << 24) | (raw[offset+5] << 16) | (raw[offset+6] << 8) | raw[offset+7];
-            
-            if (space != 0 && bits != 0xFFFFFFFF) {
-                for (int bit_idx = 0; bit_idx < 32; ++bit_idx) {
-                    if ((bits & (1 << (31 - bit_idx))) == 0) {
-                        bits |= (1 << (31 - bit_idx));
-                        raw[offset+4] = (bits >> 24) & 0xFF;
-                        raw[offset+5] = (bits >> 16) & 0xFF;
-                        raw[offset+6] = (bits >> 8) & 0xFF;
-                        raw[offset+7] = bits & 0xFF;
-                        write_block(admin_block, raw);
-                        
-                        uint32_t new_blk = space + bit_idx;
-                        std::vector<uint8_t> empty(bs_, 0);
-                        write_block(new_blk, empty);
-                        return new_blk;
-                    }
-                }
-            }
-        }
-        admin_block = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-    }
-    
-    auto chunks = alloc_contiguous_blocks(32);
-    uint32_t startblock = chunks[0].first;
-    
-    admin_block = adminspacecontainer_;
-    while (admin_block != 0) {
-        auto raw = read_block(admin_block);
-        for (uint32_t i = 0; i < adminspaces; ++i) {
-            uint32_t offset = 24 + i * 8;
-            uint32_t space = (raw[offset] << 24) | (raw[offset+1] << 16) | (raw[offset+2] << 8) | raw[offset+3];
-            if (space == 0) {
-                raw[offset] = (startblock >> 24) & 0xFF;
-                raw[offset+1] = (startblock >> 16) & 0xFF;
-                raw[offset+2] = (startblock >> 8) & 0xFF;
-                raw[offset+3] = startblock & 0xFF;
-                raw[offset+4] = 0; raw[offset+5] = 0; raw[offset+6] = 0; raw[offset+7] = 0;
-                write_block(admin_block, raw);
-                return alloc_adminspace();
-            }
-        }
-        uint32_t nxt = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-        if (nxt == 0) {
-            raw[16] = (startblock >> 24) & 0xFF;
-            raw[17] = (startblock >> 16) & 0xFF;
-            raw[18] = (startblock >> 8) & 0xFF;
-            raw[19] = startblock & 0xFF;
-            write_block(admin_block, raw);
-            
-            std::vector<uint8_t> new_container(bs_, 0);
-            fix_checksum(new_container, 0x41444D43, startblock); // ADMC
-            new_container[12] = (admin_block >> 24) & 0xFF;
-            new_container[13] = (admin_block >> 16) & 0xFF;
-            new_container[14] = (admin_block >> 8) & 0xFF;
-            new_container[15] = admin_block & 0xFF;
-            new_container[20] = 32;
-            
-            uint32_t offset = 24;
-            new_container[offset] = (startblock >> 24) & 0xFF;
-            new_container[offset+1] = (startblock >> 16) & 0xFF;
-            new_container[offset+2] = (startblock >> 8) & 0xFF;
-            new_container[offset+3] = startblock & 0xFF;
-            new_container[offset+4] = 0x80;
-            write_block(startblock, new_container);
-            
-            return alloc_adminspace();
-        }
-        admin_block = nxt;
-    }
-    throw SFSError("could not allocate admin space");
-}
-
-void SFSVolume::free_adminspace(uint32_t block) {
-    uint32_t admin_block = adminspacecontainer_;
-    uint32_t adminspaces = (bs_ - 24) / 8;
-    int guard = 0;
-    while (admin_block != 0) {
-        if (++guard > MAX_CHAIN) throw SFSError("cyclic admin space container chain");
-        auto raw = read_block(admin_block);
-        for (uint32_t i = 0; i < adminspaces; ++i) {
-            uint32_t space = (raw[24 + i * 8] << 24) | (raw[24 + i * 8 + 1] << 16) | (raw[24 + i * 8 + 2] << 8) | raw[24 + i * 8 + 3];
-            uint32_t bits = (raw[24 + i * 8 + 4] << 24) | (raw[24 + i * 8 + 5] << 16) | (raw[24 + i * 8 + 6] << 8) | raw[24 + i * 8 + 7];
-            
-            if (space != 0 && block >= space && block < space + 32) {
-                bits &= ~(1U << (31 - (block - space)));
-                raw[24 + i * 8 + 4] = (bits >> 24) & 0xFF;
-                raw[24 + i * 8 + 5] = (bits >> 16) & 0xFF;
-                raw[24 + i * 8 + 6] = (bits >> 8) & 0xFF;
-                raw[24 + i * 8 + 7] = bits & 0xFF;
-                write_block(admin_block, raw);
-                return;
-            }
-        }
-        admin_block = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-    }
-}
-
-uint32_t SFSVolume::alloc_objectnode() {
-    uint32_t nodesize = 10;
-    uint32_t nodecount_leaf = (bs_ - 20) / nodesize;
-    
-    std::function<uint32_t(uint32_t)> search_container = [&](uint32_t blk) -> uint32_t {
-        auto raw = read_block(blk);
-        uint32_t nodenumber = (raw[12] << 24) | (raw[13] << 16) | (raw[14] << 8) | raw[15];
-        uint32_t nodes = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-        
-        if (nodes == 1) { // leaf container
-            uint32_t base = 20;
-            for (uint32_t n = 0; n < nodecount_leaf; ++n) {
-                uint32_t data = (raw[base + n * nodesize] << 24) | 
-                                (raw[base + n * nodesize + 1] << 16) | 
-                                (raw[base + n * nodesize + 2] << 8) | 
-                                raw[base + n * nodesize + 3];
-                if (data == 0) {
-                    uint32_t nodeno = nodenumber + n;
-                    if (nodeno > 0) return nodeno;
-                }
-            }
-        } else {
-            uint32_t node_containers = (bs_ - 20) / 4;
-            uint32_t base = 20;
-            for (uint32_t n = 0; n < node_containers; ++n) {
-                uint32_t child_ptr = (raw[base + n * 4] << 24) | 
-                                     (raw[base + n * 4 + 1] << 16) | 
-                                     (raw[base + n * 4 + 2] << 8) | 
-                                     raw[base + n * 4 + 3];
-                if (child_ptr == 0) break;
-                bool is_full = (child_ptr & 1) != 0;
-                uint32_t child_blk = child_ptr & ~1;
-                
-                if (!is_full) {
-                    uint32_t res = search_container(child_blk);
-                    if (res != 0) return res;
-                }
-            }
-        }
-        return 0;
-    };
-    
-    uint32_t nodeno = search_container(objectnoderoot_);
-    if (nodeno != 0) return nodeno;
-    throw SFSError("objectnode tree full, expansion not yet fully ported");
-}
-
-void SFSVolume::free_objectnode(uint32_t nodeno) {
-    auto [path, blk, raw, nodenumber] = node_path(nodeno);
-    uint32_t off = 20 + (nodeno - nodenumber) * 10;
-    
-    raw[off] = 0; raw[off+1] = 0; raw[off+2] = 0; raw[off+3] = 0;
-    write_block(blk, raw);
-    
-    update_full_bits(path, false);
-}
-
-std::pair<SFSEntry, std::string> SFSVolume::split_parent(const std::string& path) {
-    auto parts = split_path(path);
-    if (parts.empty()) throw SFSError("empty path");
-    std::string key;
-    for (size_t i = 0; i < parts.size() - 1; ++i) {
-        if (i > 0) key += "/";
-        key += parts[i];
-    }
-    auto parent = resolve(key);
-    return {parent, parts.back()};
-}
-
-std::vector<uint8_t> SFSVolume::create_fsobject(const std::string& name, uint32_t size, uint32_t data, uint32_t objectnode, bool is_dir, const std::string& comment) {
-    uint8_t bits = is_dir ? 0x80 : 0x00;
-    
-    std::string name_bytes = name;
-    std::string comment_bytes = comment;
-    
-    uint32_t total_len = 25 + name_bytes.length() + 1 + comment_bytes.length() + 1;
-    if (total_len % 2 != 0) total_len += 1; // Pad to even
-    
-    std::vector<uint8_t> raw(total_len, 0);
-    uint32_t protection = 0x0000000F; // R, W, E, D
-    uint32_t datemodified = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()
-    ).count() - 252460800;
-    
-    raw[4] = (objectnode >> 24) & 0xFF; raw[5] = (objectnode >> 16) & 0xFF; raw[6] = (objectnode >> 8) & 0xFF; raw[7] = objectnode & 0xFF;
-    raw[8] = (protection >> 24) & 0xFF; raw[9] = (protection >> 16) & 0xFF; raw[10] = (protection >> 8) & 0xFF; raw[11] = protection & 0xFF;
-    raw[12] = (data >> 24) & 0xFF; raw[13] = (data >> 16) & 0xFF; raw[14] = (data >> 8) & 0xFF; raw[15] = data & 0xFF;
-    raw[16] = (size >> 24) & 0xFF; raw[17] = (size >> 16) & 0xFF; raw[18] = (size >> 8) & 0xFF; raw[19] = size & 0xFF;
-    raw[20] = (datemodified >> 24) & 0xFF; raw[21] = (datemodified >> 16) & 0xFF; raw[22] = (datemodified >> 8) & 0xFF; raw[23] = datemodified & 0xFF;
-    raw[24] = bits;
-    
-    uint32_t p = 25;
-    for (char c : name_bytes) raw[p++] = c;
-    raw[p++] = 0;
-    for (char c : comment_bytes) raw[p++] = c;
-    raw[p++] = 0;
-    
-    return raw;
-}
-
-void SFSVolume::update_object_firstdirblock(const SFSEntry& entry) {
-    if (entry.objc_block == 0) return;
-    auto raw = read_block(entry.objc_block);
-    uint32_t offset = entry.objc_offset + 16;
-    raw[offset] = (entry.firstdirblock >> 24) & 0xFF;
-    raw[offset+1] = (entry.firstdirblock >> 16) & 0xFF;
-    raw[offset+2] = (entry.firstdirblock >> 8) & 0xFF;
-    raw[offset+3] = entry.firstdirblock & 0xFF;
-    
-    raw[4] = 0; raw[5] = 0; raw[6] = 0; raw[7] = 0;
-    uint32_t c = 0;
-    for (size_t i = 0; i < raw.size() / 4; ++i) {
-        c += (raw[i*4] << 24) | (raw[i*4+1] << 16) | (raw[i*4+2] << 8) | raw[i*4+3];
-    }
-    uint32_t chk = 0xFFFFFFFF - c;
-    raw[4] = (chk >> 24) & 0xFF;
-    raw[5] = (chk >> 16) & 0xFF;
-    raw[6] = (chk >> 8) & 0xFF;
-    raw[7] = chk & 0xFF;
-    write_block(entry.objc_block, raw);
-}
-
-void SFSVolume::insert_object(const SFSEntry& parent_entry, const std::vector<uint8_t>& obj_data) {
-    uint32_t block = parent_entry.firstdirblock;
-    
-    if (block == 0) {
-        block = alloc_adminspace();
-        std::vector<uint8_t> raw(bs_, 0);
-        fix_checksum(raw, 0x4F424A43, block); // OBJC
-        raw[12] = (parent_entry.objectnode >> 24) & 0xFF;
-        raw[13] = (parent_entry.objectnode >> 16) & 0xFF;
-        raw[14] = (parent_entry.objectnode >> 8) & 0xFF;
-        raw[15] = parent_entry.objectnode & 0xFF;
-        
-        for (size_t i = 0; i < obj_data.size(); ++i) {
-            raw[24 + i] = obj_data[i];
-        }
-        write_block(block, raw);
-        
-        SFSEntry mut_parent = parent_entry;
-        mut_parent.firstdirblock = block;
-        if (mut_parent.objc_block != 0) {
-            update_object_firstdirblock(mut_parent);
-        }
-        return;
-    }
-    
-    int guard = 0;
-    while (block != 0) {
-        if (++guard > MAX_CHAIN) throw SFSError("cyclic SFS dir container chain");
-        auto raw = read_block(block);
-        uint32_t base = 24;
-        while (base + 25 < bs_) {
-            uint32_t p = base + 25;
-            while (p < bs_ && raw[p] != 0) p++;
-            int32_t name_len = p - (base + 25);
-            
-            if (name_len < 0 || raw[base + 25] == 0) {
-                // Empty slot
-                if (base + obj_data.size() + 2 <= bs_) {
-                    for (size_t i = 0; i < obj_data.size(); ++i) {
-                        raw[base + i] = obj_data[i];
-                    }
-                    if (base + obj_data.size() + 25 < bs_) {
-                        raw[base + obj_data.size() + 25] = 0;
-                    }
-                    fix_checksum(raw, 0x4F424A43, block);
-                    write_block(block, raw);
-                    return;
-                } else {
-                    break;
-                }
-            }
-            
-            uint32_t comment_start = base + 25 + name_len + 1;
-            uint32_t cp = comment_start;
-            while (cp < bs_ && raw[cp] != 0) cp++;
-            uint32_t comment_len = cp - comment_start;
-            
-            uint32_t total_len = 25 + name_len + 1 + comment_len + 1;
-            if (total_len % 2 != 0) total_len += 1;
-            base += total_len;
-        }
-        
-        uint32_t nxt = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-        if (nxt == 0) {
-            uint32_t new_blk = alloc_adminspace();
-            std::vector<uint8_t> new_raw(bs_, 0);
-            fix_checksum(new_raw, 0x4F424A43, new_blk); // OBJC
-            new_raw[12] = raw[12]; new_raw[13] = raw[13]; new_raw[14] = raw[14]; new_raw[15] = raw[15]; // parent
-            new_raw[20] = (block >> 24) & 0xFF; new_raw[21] = (block >> 16) & 0xFF; new_raw[22] = (block >> 8) & 0xFF; new_raw[23] = block & 0xFF; // prev
-            
-            for (size_t i = 0; i < obj_data.size(); ++i) {
-                new_raw[24 + i] = obj_data[i];
-            }
-            write_block(new_blk, new_raw);
-            
-            raw[16] = (new_blk >> 24) & 0xFF; raw[17] = (new_blk >> 16) & 0xFF; raw[18] = (new_blk >> 8) & 0xFF; raw[19] = new_blk & 0xFF;
-            fix_checksum(raw, 0x4F424A43, block);
-            write_block(block, raw);
-            return;
-        }
-        block = nxt;
-    }
-}
-
-
-struct BNodePath {
-    uint32_t blk;
-    std::vector<uint8_t> raw;
-    uint8_t isleaf;
-    uint8_t nodesize;
-    uint16_t nodecount;
-};
-
-void SFSVolume::format(const std::string& name, uint32_t dos_type) {
-    if (name.length() > 30) throw SFSError("Name too long");
-    std::string label = name;
-    
-    dos_type_ = dos_type ? dos_type : 0x53465300;
-    label_ = label;
-    
-    uint32_t timestamp = std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()
-    ).count() - 252460800;
-    
-    uint32_t blocks_admin = 32;
-    uint32_t blocks_reserved_start = 2;
-    uint32_t blocks_reserved_end = 1;
-    uint32_t blocks_total = blkdev_->num_blocks() / spb_;
-    total_ = blocks_total;
-    
-    uint32_t bits_per_block = (bs_ - 12) * 8;
-    uint32_t blocks_bitmap = (blocks_total + bits_per_block - 1) / bits_per_block;
-    
-    uint32_t block_adminspace = blocks_reserved_start;
-    uint32_t block_root = blocks_reserved_start + 1;
-    uint32_t block_extentbnoderoot = block_root + 3;
-    uint32_t block_bitmapbase = block_adminspace + blocks_admin;
-    uint32_t block_objectnoderoot = block_root + 4;
-    uint32_t block_recycled = block_root + 5;
-    
-    auto write_b = [&](uint32_t blk, std::vector<uint8_t>& r) {
-        blkdev_->write(blk * spb_ * blkdev_->sector_size(), r);
-    };
-    
-    // 1. AdminSpaceContainer
-    std::vector<uint8_t> raw_admc(bs_, 0);
-    raw_admc[20] = 2; // bits=2
-    raw_admc[24] = (block_adminspace >> 24) & 0xFF; raw_admc[25] = (block_adminspace >> 16) & 0xFF; raw_admc[26] = (block_adminspace >> 8) & 0xFF; raw_admc[27] = block_adminspace & 0xFF;
-    raw_admc[28] = 0xFE; raw_admc[29] = 0; raw_admc[30] = 0; raw_admc[31] = 0;
-    fix_checksum(raw_admc, 0x41444D43, block_adminspace); // ADMC
-    write_b(block_adminspace, raw_admc);
-    
-    // 2. Root ObjectContainer
-    std::vector<uint8_t> raw_objc(bs_, 0);
-    raw_objc[24] = 0; raw_objc[25] = 0; raw_objc[26] = 0; raw_objc[27] = 0; // uid, gid
-    raw_objc[28] = 0; raw_objc[29] = 0; raw_objc[30] = 0; raw_objc[31] = 1; // ROOTNODE=1
-    raw_objc[32] = 0; raw_objc[33] = 0; raw_objc[34] = 0; raw_objc[35] = 15; // protect
-    
-    raw_objc[36] = ((block_root+1) >> 24) & 0xFF; raw_objc[37] = ((block_root+1) >> 16) & 0xFF; raw_objc[38] = ((block_root+1) >> 8) & 0xFF; raw_objc[39] = (block_root+1) & 0xFF;
-    raw_objc[40] = (block_recycled >> 24) & 0xFF; raw_objc[41] = (block_recycled >> 16) & 0xFF; raw_objc[42] = (block_recycled >> 8) & 0xFF; raw_objc[43] = block_recycled & 0xFF;
-    raw_objc[44] = (timestamp >> 24) & 0xFF; raw_objc[45] = (timestamp >> 16) & 0xFF; raw_objc[46] = (timestamp >> 8) & 0xFF; raw_objc[47] = timestamp & 0xFF;
-    raw_objc[48] = 0x80; // OTYPE_DIR
-    for (size_t i = 0; i < label.length(); ++i) raw_objc[49+i] = label[i];
-    
-    uint32_t freeblks = blocks_total - blocks_admin - blocks_reserved_start - blocks_reserved_end - blocks_bitmap;
-    uint32_t o = bs_ - 36;
-    raw_objc[o+8] = (freeblks >> 24) & 0xFF; raw_objc[o+9] = (freeblks >> 16) & 0xFF; raw_objc[o+10] = (freeblks >> 8) & 0xFF; raw_objc[o+11] = freeblks & 0xFF;
-    raw_objc[o+12] = (timestamp >> 24) & 0xFF; raw_objc[o+13] = (timestamp >> 16) & 0xFF; raw_objc[o+14] = (timestamp >> 8) & 0xFF; raw_objc[o+15] = timestamp & 0xFF;
-    fix_checksum(raw_objc, 0x4F424A43, block_root); // OBJC
-    write_b(block_root, raw_objc);
-    
-    // 3. Root HashTable
-    std::vector<uint8_t> raw_htab(bs_, 0);
-    raw_htab[12] = 0; raw_htab[13] = 0; raw_htab[14] = 0; raw_htab[15] = 1; // ROOTNODE
-    
-    uint16_t h = sfs_hash(".recycled", case_sensitive_);
-    uint32_t h_idx = h % ((bs_ - 16) / 4);
-    raw_htab[16 + h_idx * 4 + 3] = 2; // RECYCLEDNODE=2
-    fix_checksum(raw_htab, 0x48544142, block_root + 1); // HTAB
-    write_b(block_root + 1, raw_htab);
-    
-    // 4. Transaction Block
-    std::vector<uint8_t> raw_trok(bs_, 0);
-    fix_checksum(raw_trok, 0x54524F4B, block_root + 2); // TROK
-    write_b(block_root + 2, raw_trok);
-    
-    // 5. ExtentNode B-Tree root
-    std::vector<uint8_t> raw_bndc(bs_, 0);
-    raw_bndc[12] = 0; raw_bndc[13] = 0; raw_bndc[14] = 1; raw_bndc[15] = 14;
-    fix_checksum(raw_bndc, 0x424E4443, block_extentbnoderoot);
-    write_b(block_extentbnoderoot, raw_bndc);
-    
-    // 6. ObjectNode root
-    std::vector<uint8_t> raw_nodc(bs_, 0);
-    raw_nodc[12] = 0; raw_nodc[13] = 0; raw_nodc[14] = 0; raw_nodc[15] = 1; // nodenumber
-    raw_nodc[16] = 0; raw_nodc[17] = 0; raw_nodc[18] = 0; raw_nodc[19] = 1; // leaf
-    
-    raw_nodc[20] = (block_root >> 24) & 0xFF; raw_nodc[21] = (block_root >> 16) & 0xFF; raw_nodc[22] = (block_root >> 8) & 0xFF; raw_nodc[23] = block_root & 0xFF;
-    raw_nodc[30] = (block_recycled >> 24) & 0xFF; raw_nodc[31] = (block_recycled >> 16) & 0xFF; raw_nodc[32] = (block_recycled >> 8) & 0xFF; raw_nodc[33] = block_recycled & 0xFF;
-    raw_nodc[38] = (h >> 8) & 0xFF; raw_nodc[39] = h & 0xFF;
-    fix_checksum(raw_nodc, 0x4E444320, block_objectnoderoot); // NODC
-    write_b(block_objectnoderoot, raw_nodc);
-    
-    // 7. Recycled ObjectContainer
-    std::vector<uint8_t> raw_recy(bs_, 0);
-    raw_recy[12] = 0; raw_recy[13] = 0; raw_recy[14] = 0; raw_recy[15] = 1; // ROOTNODE
-    raw_recy[28] = 0; raw_recy[29] = 0; raw_recy[30] = 0; raw_recy[31] = 2; // RECYCLEDNODE
-    raw_recy[32] = 0; raw_recy[33] = 0; raw_recy[34] = 0; raw_recy[35] = 3; // protect
-    raw_recy[44] = (timestamp >> 24) & 0xFF; raw_recy[45] = (timestamp >> 16) & 0xFF; raw_recy[46] = (timestamp >> 8) & 0xFF; raw_recy[47] = timestamp & 0xFF;
-    raw_recy[48] = 0x80 | 2 | 4; // dir | undeletable | quickdir
-    std::string recy_name = ".recycled";
-    for (size_t i = 0; i < recy_name.length(); ++i) raw_recy[49+i] = recy_name[i];
-    fix_checksum(raw_recy, 0x4F424A43, block_recycled);
-    write_b(block_recycled, raw_recy);
-    
-    // 8. Bitmap
-    int64_t startfree = blocks_admin + blocks_bitmap + blocks_reserved_start;
-    int64_t sizefree = blocks_total - startfree - blocks_reserved_end;
-    
-    uint32_t block = block_bitmapbase;
-    for (uint32_t i = 0; i < blocks_bitmap; ++i) {
-        std::vector<uint8_t> raw_btmp(bs_, 0);
-        for (uint32_t cnt2 = 0; cnt2 < (bs_ - 12) / 4; ++cnt2) {
-            uint32_t val = 0;
-            if (startfree > 0) {
-                startfree -= 32;
-                if (startfree < 0) {
-                    val = (1U << (-startfree)) - 1;
-                    sizefree += startfree;
-                }
-            } else if (sizefree > 0) {
-                sizefree -= 32;
-                if (sizefree < 0) {
-                    val = ~((1U << (-sizefree)) - 1);
-                } else {
-                    val = 0xFFFFFFFF;
-                }
-            } else {
-                break;
-            }
-            raw_btmp[12 + cnt2 * 4] = (val >> 24) & 0xFF;
-            raw_btmp[12 + cnt2 * 4 + 1] = (val >> 16) & 0xFF;
-            raw_btmp[12 + cnt2 * 4 + 2] = (val >> 8) & 0xFF;
-            raw_btmp[12 + cnt2 * 4 + 3] = val & 0xFF;
-        }
-        fix_checksum(raw_btmp, 0x42544D50, block); // BTMP
-        write_b(block, raw_btmp);
-        block++;
-    }
-    
-    // 9. Root blocks
-    std::vector<uint8_t> raw_root(bs_, 0);
-    raw_root[12] = 0; raw_root[13] = 3; // version
-    raw_root[16] = (timestamp >> 24) & 0xFF; raw_root[17] = (timestamp >> 16) & 0xFF; raw_root[18] = (timestamp >> 8) & 0xFF; raw_root[19] = timestamp & 0xFF;
-    raw_root[20] = 64; // ROOTBITS_RECYCLED
-    uint64_t lastbyte = (uint64_t)blocks_total * bs_;
-    raw_root[32] = 0; raw_root[33] = 0; raw_root[34] = 0; raw_root[35] = 0;
-    raw_root[36] = 0; raw_root[37] = 0; raw_root[38] = 0; raw_root[39] = 0;
-    uint32_t lb_h = lastbyte >> 32;
-    uint32_t lb_l = lastbyte & 0xFFFFFFFF;
-    raw_root[40] = (lb_h >> 24) & 0xFF; raw_root[41] = (lb_h >> 16) & 0xFF; raw_root[42] = (lb_h >> 8) & 0xFF; raw_root[43] = lb_h & 0xFF;
-    raw_root[44] = (lb_l >> 24) & 0xFF; raw_root[45] = (lb_l >> 16) & 0xFF; raw_root[46] = (lb_l >> 8) & 0xFF; raw_root[47] = lb_l & 0xFF;
-    
-    raw_root[48] = (blocks_total >> 24) & 0xFF; raw_root[49] = (blocks_total >> 16) & 0xFF; raw_root[50] = (blocks_total >> 8) & 0xFF; raw_root[51] = blocks_total & 0xFF;
-    raw_root[52] = (bs_ >> 24) & 0xFF; raw_root[53] = (bs_ >> 16) & 0xFF; raw_root[54] = (bs_ >> 8) & 0xFF; raw_root[55] = bs_ & 0xFF;
-    
-    raw_root[96] = (block_bitmapbase >> 24) & 0xFF; raw_root[97] = (block_bitmapbase >> 16) & 0xFF; raw_root[98] = (block_bitmapbase >> 8) & 0xFF; raw_root[99] = block_bitmapbase & 0xFF;
-    raw_root[100] = (block_adminspace >> 24) & 0xFF; raw_root[101] = (block_adminspace >> 16) & 0xFF; raw_root[102] = (block_adminspace >> 8) & 0xFF; raw_root[103] = block_adminspace & 0xFF;
-    raw_root[104] = (block_root >> 24) & 0xFF; raw_root[105] = (block_root >> 16) & 0xFF; raw_root[106] = (block_root >> 8) & 0xFF; raw_root[107] = block_root & 0xFF;
-    raw_root[108] = (block_extentbnoderoot >> 24) & 0xFF; raw_root[109] = (block_extentbnoderoot >> 16) & 0xFF; raw_root[110] = (block_extentbnoderoot >> 8) & 0xFF; raw_root[111] = block_extentbnoderoot & 0xFF;
-    raw_root[112] = (block_objectnoderoot >> 24) & 0xFF; raw_root[113] = (block_objectnoderoot >> 16) & 0xFF; raw_root[114] = (block_objectnoderoot >> 8) & 0xFF; raw_root[115] = block_objectnoderoot & 0xFF;
-    
-    fix_checksum(raw_root, 0x53465300, 0); // ROOT
-    write_b(0, raw_root);
-    
-    fix_checksum(raw_root, 0x53465300, blocks_total - 1);
-    write_b(blocks_total - 1, raw_root);
-    
-    read_only_ = false;
-    open();
-}
-
-void SFSVolume::add_extent(uint32_t start, uint32_t nxt, uint32_t prev, uint32_t blocks) {
-    std::vector<BNodePath> path;
-    uint32_t cur = extentbnoderoot_;
-    
-    while (true) {
-        auto raw = read_block(cur);
-        uint16_t nodecount = (raw[12] << 8) | raw[13];
-        uint8_t isleaf = raw[14];
-        uint8_t nodesize = raw[15];
-        
-        path.push_back({cur, raw, isleaf, nodesize, nodecount});
-        
-        if (isleaf) break;
-        
-        uint32_t chosen_child = 0;
-        uint32_t base = 16;
-        for (int n = nodecount - 1; n >= 0; --n) {
-            uint32_t nkey = (raw[base + n * nodesize] << 24) | (raw[base + n * nodesize + 1] << 16) | (raw[base + n * nodesize + 2] << 8) | raw[base + n * nodesize + 3];
-            if (n == 0 || start >= nkey) {
-                chosen_child = (raw[base + n * nodesize + 4] << 24) | (raw[base + n * nodesize + 5] << 16) | (raw[base + n * nodesize + 6] << 8) | raw[base + n * nodesize + 7];
-                break;
-            }
-        }
-        cur = chosen_child;
-    }
-    
-    std::vector<uint8_t> node_data(14, 0);
-    node_data[0] = (start >> 24) & 0xFF; node_data[1] = (start >> 16) & 0xFF; node_data[2] = (start >> 8) & 0xFF; node_data[3] = start & 0xFF;
-    node_data[4] = (nxt >> 24) & 0xFF; node_data[5] = (nxt >> 16) & 0xFF; node_data[6] = (nxt >> 8) & 0xFF; node_data[7] = nxt & 0xFF;
-    node_data[8] = (prev >> 24) & 0xFF; node_data[9] = (prev >> 16) & 0xFF; node_data[10] = (prev >> 8) & 0xFF; node_data[11] = prev & 0xFF;
-    node_data[12] = (blocks >> 8) & 0xFF; node_data[13] = blocks & 0xFF;
-    
-    uint32_t current_key = start;
-    std::vector<uint8_t> current_data = node_data;
-    
-    while (!path.empty()) {
-        auto p = path.back();
-        path.pop_back();
-        
-        uint32_t max_nodes = (bs_ - 16) / p.nodesize;
-        
-        if (p.nodecount < max_nodes) {
-            uint32_t base = 16;
-            uint32_t insert_idx = 0;
-            for (int n = p.nodecount - 1; n >= 0; --n) {
-                uint32_t nkey = (p.raw[base + n * p.nodesize] << 24) | (p.raw[base + n * p.nodesize + 1] << 16) | (p.raw[base + n * p.nodesize + 2] << 8) | p.raw[base + n * p.nodesize + 3];
-                if (current_key > nkey) {
-                    insert_idx = n + 1;
-                    break;
-                }
-            }
-            
-            if (insert_idx < p.nodecount) {
-                uint32_t src_start = base + insert_idx * p.nodesize;
-                uint32_t src_end = base + p.nodecount * p.nodesize;
-                for (int i = src_end - 1; i >= (int)src_start; --i) {
-                    p.raw[i + p.nodesize] = p.raw[i];
-                }
-            }
-            
-            for (size_t i = 0; i < current_data.size(); ++i) {
-                p.raw[base + insert_idx * p.nodesize + i] = current_data[i];
-            }
-            
-            p.nodecount++;
-            p.raw[12] = (p.nodecount >> 8) & 0xFF;
-            p.raw[13] = p.nodecount & 0xFF;
-            write_block(p.blk, p.raw);
-            return;
-        } else {
-            uint32_t new_blk = alloc_adminspace();
-            std::vector<uint8_t> new_raw(bs_, 0);
-            fix_checksum(new_raw, 0x424E4443, new_blk); // BNDC
-            
-            uint16_t half = p.nodecount / 2;
-            uint16_t remain = p.nodecount - half;
-            
-            uint32_t base = 16;
-            uint32_t src_start = base + remain * p.nodesize;
-            uint32_t src_end = base + p.nodecount * p.nodesize;
-            
-            for (uint32_t i = 0; i < src_end - src_start; ++i) {
-                new_raw[base + i] = p.raw[src_start + i];
-            }
-            
-            new_raw[12] = (half >> 8) & 0xFF; new_raw[13] = half & 0xFF;
-            new_raw[14] = p.isleaf;
-            new_raw[15] = p.nodesize;
-            
-            p.raw[12] = (remain >> 8) & 0xFF; p.raw[13] = remain & 0xFF;
-            
-            uint32_t new_key = (new_raw[base] << 24) | (new_raw[base+1] << 16) | (new_raw[base+2] << 8) | new_raw[base+3];
-            
-            if (current_key < new_key) {
-                uint32_t insert_idx = 0;
-                for (int n = remain - 1; n >= 0; --n) {
-                    uint32_t nkey = (p.raw[base + n * p.nodesize] << 24) | (p.raw[base + n * p.nodesize + 1] << 16) | (p.raw[base + n * p.nodesize + 2] << 8) | p.raw[base + n * p.nodesize + 3];
-                    if (current_key > nkey) {
-                        insert_idx = n + 1;
-                        break;
-                    }
-                }
-                if (insert_idx < remain) {
-                    uint32_t s_start = base + insert_idx * p.nodesize;
-                    uint32_t s_end = base + remain * p.nodesize;
-                    for (int i = s_end - 1; i >= (int)s_start; --i) {
-                        p.raw[i + p.nodesize] = p.raw[i];
-                    }
-                }
-                for (size_t i = 0; i < current_data.size(); ++i) {
-                    p.raw[base + insert_idx * p.nodesize + i] = current_data[i];
-                }
-                remain++;
-                p.raw[12] = (remain >> 8) & 0xFF; p.raw[13] = remain & 0xFF;
-            } else {
-                uint32_t insert_idx = 0;
-                for (int n = half - 1; n >= 0; --n) {
-                    uint32_t nkey = (new_raw[base + n * p.nodesize] << 24) | (new_raw[base + n * p.nodesize + 1] << 16) | (new_raw[base + n * p.nodesize + 2] << 8) | new_raw[base + n * p.nodesize + 3];
-                    if (current_key > nkey) {
-                        insert_idx = n + 1;
-                        break;
-                    }
-                }
-                if (insert_idx < half) {
-                    uint32_t s_start = base + insert_idx * p.nodesize;
-                    uint32_t s_end = base + half * p.nodesize;
-                    for (int i = s_end - 1; i >= (int)s_start; --i) {
-                        new_raw[i + p.nodesize] = new_raw[i];
-                    }
-                }
-                for (size_t i = 0; i < current_data.size(); ++i) {
-                    new_raw[base + insert_idx * p.nodesize + i] = current_data[i];
-                }
-                half++;
-                new_raw[12] = (half >> 8) & 0xFF; new_raw[13] = half & 0xFF;
-                new_key = (new_raw[base] << 24) | (new_raw[base+1] << 16) | (new_raw[base+2] << 8) | new_raw[base+3];
-            }
-            
-            write_block(p.blk, p.raw);
-            write_block(new_blk, new_raw);
-            
-            current_key = new_key;
-            current_data.assign(8, 0);
-            current_data[0] = (new_key >> 24) & 0xFF; current_data[1] = (new_key >> 16) & 0xFF; current_data[2] = (new_key >> 8) & 0xFF; current_data[3] = new_key & 0xFF;
-            current_data[4] = (new_blk >> 24) & 0xFF; current_data[5] = (new_blk >> 16) & 0xFF; current_data[6] = (new_blk >> 8) & 0xFF; current_data[7] = new_blk & 0xFF;
-            
-            if (path.empty()) {
-                uint32_t old_root_new_blk = alloc_adminspace();
-                std::vector<uint8_t> old_root_new_raw = p.raw;
-                old_root_new_raw[8] = (old_root_new_blk >> 24) & 0xFF; old_root_new_raw[9] = (old_root_new_blk >> 16) & 0xFF; old_root_new_raw[10] = (old_root_new_blk >> 8) & 0xFF; old_root_new_raw[11] = old_root_new_blk & 0xFF;
-                write_block(old_root_new_blk, old_root_new_raw);
-                
-                std::vector<uint8_t> new_root(bs_, 0);
-                fix_checksum(new_root, 0x424E4443, p.blk);
-                new_root[12] = 0; new_root[13] = 2; // count 2
-                new_root[14] = 0; // isleaf
-                new_root[15] = 8; // nodesize
-                
-                new_root[16] = 0; new_root[17] = 0; new_root[18] = 0; new_root[19] = 0;
-                new_root[20] = (old_root_new_blk >> 24) & 0xFF; new_root[21] = (old_root_new_blk >> 16) & 0xFF; new_root[22] = (old_root_new_blk >> 8) & 0xFF; new_root[23] = old_root_new_blk & 0xFF;
-                
-                new_root[24] = (new_key >> 24) & 0xFF; new_root[25] = (new_key >> 16) & 0xFF; new_root[26] = (new_key >> 8) & 0xFF; new_root[27] = new_key & 0xFF;
-                new_root[28] = (new_blk >> 24) & 0xFF; new_root[29] = (new_blk >> 16) & 0xFF; new_root[30] = (new_blk >> 8) & 0xFF; new_root[31] = new_blk & 0xFF;
-                
-                write_block(p.blk, new_root);
-                return;
-            }
-        }
-    }
-}
-
-SFSEntry SFSVolume::parse_object(const std::vector<uint8_t>& raw, uint32_t off, uint32_t block) {
-    SFSEntry e;
-    e.objc_block = block;
-    e.objc_offset = off;
-    e.uid = (raw[off] << 8) | raw[off+1];
-    e.gid = (raw[off+2] << 8) | raw[off+3];
-    e.objectnode = (raw[off+4] << 24) | (raw[off+5] << 16) | (raw[off+6] << 8) | raw[off+7];
-    e.protect = (raw[off+8] << 24) | (raw[off+9] << 16) | (raw[off+10] << 8) | raw[off+11];
-    
-    uint32_t a = (raw[off+12] << 24) | (raw[off+13] << 16) | (raw[off+14] << 8) | raw[off+15];
-    uint32_t b = (raw[off+16] << 24) | (raw[off+17] << 16) | (raw[off+18] << 8) | raw[off+19];
-    
-    e.secs = (raw[off+20] << 24) | (raw[off+21] << 16) | (raw[off+22] << 8) | raw[off+23];
-    e.bits = raw[off+24];
-    
-    if (e.bits & OTYPE_DIR) {
-        e.hashtable = a;
-        e.firstdirblock = b;
-    } else {
-        e.data = a;
-        e.size = b;
-    }
-    
-    size_t p = off + 25;
-    size_t end = p;
-    while (end < raw.size() && raw[end] != 0) end++;
-    e.name = std::string((char*)&raw[p], end - p);
-    
-    p = end + 1;
-    end = p;
-    while (end < raw.size() && raw[end] != 0) end++;
-    e.comment = std::string((char*)&raw[p], end - p);
-    
-    return e;
-}
-
-void SFSVolume::iter_container_objects(const std::vector<uint8_t>& raw, uint32_t block, std::function<void(const SFSEntry&)> callback) {
-    uint32_t off = 24;
-    int guard = 0;
-    while (off + 27 < bs_) {
-        if (++guard > MAX_CHAIN) throw SFSError("runaway object container scan");
-        uint32_t objectnode = (raw[off+4] << 24) | (raw[off+5] << 16) | (raw[off+6] << 8) | raw[off+7];
-        if (objectnode == 0) break;
-        
-        SFSEntry e = parse_object(raw, off, block);
-        callback(e);
-        
-        off = off + 25 + e.name.length() + 1 + e.comment.length() + 1;
-        if (off & 1) off += 1;
-    }
-}
-
-std::vector<SFSEntry> SFSVolume::dir_entries(const SFSEntry& entry) {
-    std::vector<SFSEntry> entries;
-    uint32_t block = entry.firstdirblock;
-    int guard = 0;
-    while (block) {
-        if (++guard > MAX_CHAIN) throw SFSError("cyclic SFS dir container chain");
-        auto raw = read_checked(block, OBJC_ID);
-        iter_container_objects(raw, block, [&](const SFSEntry& e) {
-            entries.push_back(e);
-        });
-        block = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-    }
-    return entries;
-}
-
-bool SFSVolume::names_equal(const std::string& a, const std::string& b) const {
-    if (case_sensitive_) return a == b;
-    if (a.length() != b.length()) return false;
-    for (size_t i = 0; i < a.length(); i++) {
-        uint8_t ca = a[i];
-        if (ca >= 0x61 && ca <= 0x7A) ca -= 0x20;
-        uint8_t cb = b[i];
-        if (cb >= 0x61 && cb <= 0x7A) cb -= 0x20;
-        if (ca != cb) return false;
-    }
-    return true;
-}
-
-SFSEntry SFSVolume::resolve(const std::string& path) {
-    SFSEntry e = root_obj_;
-    if (path.empty()) return e;
-    
-    auto parts = split_path(path);
-    for (const auto& part : parts) {
-        if (e.is_link()) throw SFSError("resolve through link not implemented");
-        if (!e.is_dir()) throw SFSError("not a directory");
-        
-        bool found = false;
-        for (const auto& child : dir_entries(e)) {
-            if (names_equal(child.name_str(), part)) {
-                e = child;
-                found = true;
-                break;
-            }
-        }
-        if (!found) throw SFSError("path not found: " + part);
-    }
-    return e;
-}
-
-std::vector<Entry> SFSVolume::list_dir(const std::string& path) {
-    auto e = resolve(path);
-    if (!e.is_dir()) throw SFSError("not a directory");
-
-    std::vector<Entry> res;
-    for (const auto& child : dir_entries(e)) {
-        Entry ce;
-        ce.name = std::vector<uint8_t>(child.name.begin(), child.name.end());
-        ce.type = child.is_dir() ? 2 : (child.is_file() ? 1 : 0);
-        ce.size = child.is_file() ? child.size : 0;
-        ce.comment = std::vector<uint8_t>(child.comment.begin(), child.comment.end());
-        ce.blk = child.objectnode;
-        ce.protect = child.protect;
-        // SFS stores secs since Amiga epoch (1978-01-01)
-        if (child.secs > 0) {
-            // Convert to Unix timestamp: add offset from 1970 to 1978
-            // 8 years = 2922 days (including leap years 1972, 1976)
-            constexpr int64_t AMIGA_UNIX_OFFSET = 2922LL * 86400LL;
-            ce.mtime_unix = static_cast<int64_t>(child.secs) + AMIGA_UNIX_OFFSET;
-        }
-        res.push_back(ce);
-    }
-    return res;
-}
-
-std::pair<uint32_t, uint16_t> SFSVolume::find_extent(uint32_t key) {
-    uint32_t blocknr = extentbnoderoot_;
-    int guard = 0;
-    while (true) {
-        if (++guard > MAX_CHAIN) throw SFSError("SFS extent btree too deep");
-        auto raw = read_checked(blocknr, BNDC_ID);
-        uint16_t nodecount = (raw[12] << 8) | raw[13];
-        uint8_t isleaf = raw[14];
-        uint8_t nodesize = raw[15];
-        
-        if (nodecount == 0) throw SFSError("empty SFS extent btree node");
-        
-        uint32_t base = 16;
-        uint32_t chosen = 0;
-        for (int n = nodecount - 1; n >= 0; n--) {
-            uint32_t noff = base + n * nodesize;
-            uint32_t nkey = (raw[noff] << 24) | (raw[noff+1] << 16) | (raw[noff+2] << 8) | raw[noff+3];
-            if (n == 0 || key >= nkey) {
-                chosen = noff;
-                break;
-            }
-        }
-        
-        if (isleaf) {
-            uint32_t nkey = (raw[chosen] << 24) | (raw[chosen+1] << 16) | (raw[chosen+2] << 8) | raw[chosen+3];
-            uint32_t nxt = (raw[chosen+4] << 24) | (raw[chosen+5] << 16) | (raw[chosen+6] << 8) | raw[chosen+7];
-            uint16_t blocks = (raw[chosen+12] << 8) | raw[chosen+13];
-            if (nkey != key) throw SFSError("SFS extent not found");
-            return {nxt, blocks};
-        }
-        blocknr = (raw[chosen+4] << 24) | (raw[chosen+5] << 16) | (raw[chosen+6] << 8) | raw[chosen+7];
-    }
-}
-
-void SFSVolume::read_data(const SFSEntry& entry, std::function<void(std::span<const uint8_t>)> callback) {
-    uint32_t remaining = entry.size;
-    uint32_t key = entry.data;
-    
-    int guard = 0;
-    while (remaining > 0) {
-        if (++guard > MAX_CHAIN) throw SFSError("cyclic SFS data chain");
-        auto [nxt, blocks] = find_extent(key);
-        
-        uint32_t blocks_left = blocks;
-        uint32_t blk = key;
-        while (blocks_left > 0 && remaining > 0) {
-            uint32_t n = std::min<uint32_t>(blocks_left, std::max<uint32_t>(1, (16 << 20) / bs_));
-            auto data = read_block(blk, n);
-            uint32_t send = std::min<uint32_t>(remaining, data.size());
-            callback(std::span<const uint8_t>(data.data(), send));
-            remaining -= send;
-            blk += n;
-            blocks_left -= n;
-        }
-        key = nxt;
-    }
-}
-
-std::string SFSVolume::read_softlink(const SFSEntry& entry) {
-    std::string link;
-    read_data(entry, [&](std::span<const uint8_t> data) {
-        link.append((const char*)data.data(), data.size());
-    });
-    return link;
-}
-
-void SFSVolume::read_file(const std::string& path, std::function<void(std::span<const uint8_t>)> callback) {
-    auto e = resolve(path);
-    if (e.is_link()) throw SFSError("hard link: open the link target instead");
-    if (!e.is_file()) throw SFSError("not a file");
-    read_data(e, callback);
-}
-
-void SFSVolume::walk(const std::string& path, std::function<void(const std::string&, const SFSEntry&)> callback) {
-    auto start = resolve(path);
-    if (!start.is_dir()) throw SFSError("not a directory");
-    
-    std::string base;
-    auto parts = split_path(path);
-    for (size_t i = 0; i < parts.size(); ++i) {
-        if (i > 0) base += "/";
-        base += parts[i];
-    }
-    
-    std::vector<std::pair<std::string, SFSEntry>> stack;
-    stack.push_back({base, start});
-    
-    while (!stack.empty()) {
-        auto [prefix, e] = stack.back();
-        stack.pop_back();
-        
-        for (const auto& child : dir_entries(e)) {
-            callback(prefix, child);
-            if (child.is_dir()) {
-                std::string sub = (prefix.empty() ? "" : prefix + "/") + child.name_str();
-                stack.push_back({sub, child});
-            }
-        }
-    }
-}
-
-uint32_t SFSVolume::node_shift() const {
-    return (bs_ == 32768) ? 15 - 5 : (bs_ == 16384) ? 14 - 5 : (bs_ == 8192) ? 13 - 5 : (bs_ == 4096) ? 12 - 5 : (bs_ == 2048) ? 11 - 5 : (bs_ == 1024) ? 10 - 5 : 9 - 5;
-}
-
-std::tuple<std::vector<SFSVolume::NodePathEl>, uint32_t, std::vector<uint8_t>, uint32_t> SFSVolume::node_path(uint32_t nodeno) {
-    uint32_t shift = node_shift();
-    uint32_t blk = objectnoderoot_;
-    std::vector<NodePathEl> path;
-    
-    int guard = 0;
-    while (true) {
-        if (++guard > 64) throw SFSError("node tree too deep");
-        auto raw = read_block(blk);
-        uint32_t id = (raw[0] << 24) | (raw[1] << 16) | (raw[2] << 8) | raw[3];
-        if (id != 0x4E444320) throw SFSError("bad NDC block");
-        
-        uint32_t nodenumber = (raw[12] << 24) | (raw[13] << 16) | (raw[14] << 8) | raw[15];
-        uint32_t nodes = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-        
-        if (nodes == 1) {
-            return {path, blk, raw, nodenumber};
-        }
-        
-        uint32_t idx = (nodeno - nodenumber) / nodes;
-        uint32_t ptr_off = 20 + idx * 4;
-        uint32_t ptr = (raw[ptr_off] << 24) | (raw[ptr_off+1] << 16) | (raw[ptr_off+2] << 8) | raw[ptr_off+3];
-        if (ptr == 0) throw SFSError("node not present in tree");
-        
-        path.push_back({blk, raw, idx});
-        blk = ptr >> shift;
-        blk &= ~0;
-    }
-}
-
-void SFSVolume::update_full_bits(const std::vector<NodePathEl>& path, bool child_full) {
-    auto leaf_is_full = [&](const std::vector<uint8_t>& r) {
-        uint32_t cap = (bs_ - 20) / 10;
-        uint32_t nn = (r[12] << 24) | (r[13] << 16) | (r[14] << 8) | r[15];
-        for (uint32_t n = 0; n < cap; ++n) {
-            if (nn + n == 0) continue;
-            uint32_t d = (r[20 + n * 10] << 24) | (r[20 + n * 10 + 1] << 16) | (r[20 + n * 10 + 2] << 8) | r[20 + n * 10 + 3];
-            if (d == 0) return false;
-        }
-        return true;
-    };
-    
-    auto index_is_full = [&](const std::vector<uint8_t>& r) {
-        uint32_t cap = (bs_ - 20) / 4;
-        for (uint32_t n = 0; n < cap; ++n) {
-            uint32_t p = (r[20 + n * 4] << 24) | (r[20 + n * 4 + 1] << 16) | (r[20 + n * 4 + 2] << 8) | r[20 + n * 4 + 3];
-            if (p == 0 || (p & 1) == 0) return false;
-        }
-        return true;
-    };
-    
-    bool cf = child_full;
-    for (int i = path.size() - 1; i >= 0; --i) {
-        auto p = path[i];
-        uint32_t ptr_off = 20 + p.idx * 4;
-        uint32_t ptr = (p.raw[ptr_off] << 24) | (p.raw[ptr_off+1] << 16) | (p.raw[ptr_off+2] << 8) | p.raw[ptr_off+3];
-        
-        bool was_container_full = index_is_full(p.raw);
-        if (cf) ptr |= 1; else ptr &= ~1;
-        p.raw[ptr_off] = (ptr >> 24) & 0xFF; p.raw[ptr_off+1] = (ptr >> 16) & 0xFF; p.raw[ptr_off+2] = (ptr >> 8) & 0xFF; p.raw[ptr_off+3] = ptr & 0xFF;
-        write_block(p.blk, p.raw);
-        
-        if (cf) {
-            cf = index_is_full(p.raw);
-            if (!cf) break;
-        } else {
-            if (!was_container_full) break;
-            cf = false;
-        }
-    }
-}
-
-void SFSVolume::set_node(uint32_t nodeno, uint32_t data, uint32_t nxt, uint16_t h16) {
-    auto [path, blk, raw, nodenumber] = node_path(nodeno);
-    uint32_t off = 20 + (nodeno - nodenumber) * 10;
-    
-    raw[off] = (data >> 24) & 0xFF; raw[off+1] = (data >> 16) & 0xFF; raw[off+2] = (data >> 8) & 0xFF; raw[off+3] = data & 0xFF;
-    raw[off+4] = (nxt >> 24) & 0xFF; raw[off+5] = (nxt >> 16) & 0xFF; raw[off+6] = (nxt >> 8) & 0xFF; raw[off+7] = nxt & 0xFF;
-    raw[off+8] = (h16 >> 8) & 0xFF; raw[off+9] = h16 & 0xFF;
-    
-    write_block(blk, raw);
-    
-    auto leaf_is_full = [&](const std::vector<uint8_t>& r) {
-        uint32_t cap = (bs_ - 20) / 10;
-        uint32_t nn = (r[12] << 24) | (r[13] << 16) | (r[14] << 8) | r[15];
-        for (uint32_t n = 0; n < cap; ++n) {
-            if (nn + n == 0) continue;
-            uint32_t d = (r[20 + n * 10] << 24) | (r[20 + n * 10 + 1] << 16) | (r[20 + n * 10 + 2] << 8) | r[20 + n * 10 + 3];
-            if (d == 0) return false;
-        }
-        return true;
-    };
-    
-    update_full_bits(path, leaf_is_full(raw));
-}
-
-void SFSVolume::hash_insert(const SFSEntry& parent, uint32_t nodeno, uint16_t h16) {
-    if (parent.hashtable == 0) return;
-    auto hraw = read_block(parent.hashtable);
-    uint32_t idx = h16 % ((bs_ - 16) / 4);
-    uint32_t ptr_off = 16 + idx * 4;
-    uint32_t head = (hraw[ptr_off] << 24) | (hraw[ptr_off+1] << 16) | (hraw[ptr_off+2] << 8) | hraw[ptr_off+3];
-    
-    auto [path, blk, raw, nodenumber] = node_path(nodeno);
-    uint32_t off = 20 + (nodeno - nodenumber) * 10;
-    uint32_t data = (raw[off] << 24) | (raw[off+1] << 16) | (raw[off+2] << 8) | raw[off+3];
-    
-    set_node(nodeno, data, head, h16);
-    
-    hraw[ptr_off] = (nodeno >> 24) & 0xFF; hraw[ptr_off+1] = (nodeno >> 16) & 0xFF; hraw[ptr_off+2] = (nodeno >> 8) & 0xFF; hraw[ptr_off+3] = nodeno & 0xFF;
-    write_block(parent.hashtable, hraw);
-}
-
-void SFSVolume::hash_remove(const SFSEntry& parent, const SFSEntry& entry) {
-    if (parent.hashtable == 0) return;
-    
-    uint16_t h16 = sfs_hash(entry.name_str(), case_sensitive_);
-    uint32_t idx = h16 % ((bs_ - 16) / 4);
-    
-    auto hraw = read_block(parent.hashtable);
-    uint32_t ptr_off = 16 + idx * 4;
-    uint32_t node = (hraw[ptr_off] << 24) | (hraw[ptr_off+1] << 16) | (hraw[ptr_off+2] << 8) | hraw[ptr_off+3];
-    
-    uint32_t prev = 0;
-    int guard = 0;
-    while (node != 0 && node != entry.objectnode) {
-        if (++guard > MAX_CHAIN) throw SFSError("cyclic hash chain");
-        prev = node;
-        auto [path, blk, raw, nodenumber] = node_path(node);
-        uint32_t off = 20 + (node - nodenumber) * 10;
-        node = (raw[off+4] << 24) | (raw[off+5] << 16) | (raw[off+6] << 8) | raw[off+7];
-    }
-    if (node == 0) return;
-    
-    auto [path, blk, raw, nodenumber] = node_path(entry.objectnode);
-    uint32_t off = 20 + (entry.objectnode - nodenumber) * 10;
-    uint32_t nxt = (raw[off+4] << 24) | (raw[off+5] << 16) | (raw[off+6] << 8) | raw[off+7];
-    
-    if (prev == 0) {
-        hraw[ptr_off] = (nxt >> 24) & 0xFF; hraw[ptr_off+1] = (nxt >> 16) & 0xFF; hraw[ptr_off+2] = (nxt >> 8) & 0xFF; hraw[ptr_off+3] = nxt & 0xFF;
-        write_block(parent.hashtable, hraw);
-    } else {
-        auto [ppath, pblk, praw, pnodenumber] = node_path(prev);
-        uint32_t poff = 20 + (prev - pnodenumber) * 10;
-        uint32_t pdata = (praw[poff] << 24) | (praw[poff+1] << 16) | (praw[poff+2] << 8) | praw[poff+3];
-        uint16_t ph = (praw[poff+8] << 8) | praw[poff+9];
-        set_node(prev, pdata, nxt, ph);
-    }
-}
-
-void SFSVolume::write_file(const std::string& path, std::span<const uint8_t> data, const WriteParams& params) {
-    require_writable();
-    auto [parent, name] = split_parent(path);
-    if (!parent.is_dir()) throw SFSError("parent is not a directory");
-    
-    try {
-        resolve(path);
-        throw SFSError("file already exists: " + path);
-    } catch (const SFSError& e) {
-        if (std::string(e.what()).find("not found") == std::string::npos) throw;
-    }
-    
-    uint32_t nodeno = alloc_objectnode();
-    uint32_t blocks_needed = (data.size() + bs_ - 1) / bs_;
-    
-    uint32_t first_data_block = 0;
-    if (blocks_needed > 0) {
-        auto chunks = alloc_blocks(blocks_needed);
-        first_data_block = chunks[0].first;
-        
-        uint32_t written = 0;
-        for (size_t i = 0; i < chunks.size(); ++i) {
-            uint32_t start_blk = chunks[i].first;
-            uint32_t count = chunks[i].second;
-            
-            uint32_t chunk_len = std::min<uint32_t>(count * bs_, data.size() - written);
-            std::vector<uint8_t> chunk_data(data.begin() + written, data.begin() + written + chunk_len);
-            if (chunk_data.size() % bs_ != 0) {
-                chunk_data.resize(((chunk_data.size() + bs_ - 1) / bs_) * bs_, 0);
-            }
-            blkdev_->write(start_blk * spb_ * blkdev_->sector_size(), chunk_data);
-            written += chunk_len;
-            
-            uint32_t nxt = (i + 1 < chunks.size()) ? chunks[i+1].first : 0;
-            uint32_t prev = (i > 0) ? chunks[i-1].first : 0;
-            add_extent(start_blk, nxt, prev, count);
-        }
-    }
-    
-    auto obj_data = create_fsobject(name, data.size(), first_data_block, nodeno, false, params.comment);
-    insert_object(parent, obj_data);
-    
-    uint16_t h16 = sfs_hash(name, case_sensitive_);
-    
-    uint32_t obj_blk = 0;
-    uint32_t b = parent.firstdirblock;
-    while (b != 0) {
-        auto r = read_block(b);
-        uint32_t base = 24;
-        while (base + 25 < bs_) {
-            uint32_t p = base + 25;
-            while (p < bs_ && r[p] != 0) p++;
-            int32_t nl = p - (base + 25);
-            if (nl >= 0 && r[base + 25] != 0) {
-                std::string n_str((char*)&r[base + 25], nl);
-                if (n_str == name) {
-                    obj_blk = b;
-                    break;
-                }
-                uint32_t cs = base + 25 + nl + 1;
-                uint32_t cp = cs;
-                while (cp < bs_ && r[cp] != 0) cp++;
-                uint32_t cl = cp - cs;
-                uint32_t tl = 25 + nl + 1 + cl + 1;
-                if (tl % 2 != 0) tl += 1;
-                base += tl;
-            } else {
-                break;
-            }
-        }
-        if (obj_blk != 0) break;
-        b = (r[16] << 24) | (r[17] << 16) | (r[18] << 8) | r[19];
-    }
-    
-    set_node(nodeno, obj_blk, 0, h16);
-    hash_insert(parent, nodeno, h16);
-    
-    auto root_raw = read_block(rootobjectcontainer_);
-    root_raw[bs_ - 36 + 8] = (freeblocks_ >> 24) & 0xFF;
-    root_raw[bs_ - 36 + 9] = (freeblocks_ >> 16) & 0xFF;
-    root_raw[bs_ - 36 + 10] = (freeblocks_ >> 8) & 0xFF;
-    root_raw[bs_ - 36 + 11] = freeblocks_ & 0xFF;
-    write_block(rootobjectcontainer_, root_raw);
-    
-    touch_volume();
-}
-
-void SFSVolume::mkdir(const std::string& path) {
-    require_writable();
-    auto [parent, name] = split_parent(path);
-    if (!parent.is_dir()) throw SFSError("parent is not a directory");
-    
-    try {
-        resolve(path);
-        throw SFSError("already exists: " + path);
-    } catch (const SFSError& e) {
-        if (std::string(e.what()).find("not found") == std::string::npos) throw;
-    }
-    
-    uint32_t nodeno = alloc_objectnode();
-    auto obj_data = create_fsobject(name, 0, 0, nodeno, true);
-    insert_object(parent, obj_data);
-    
-    uint16_t h16 = sfs_hash(name, case_sensitive_);
-    
-    uint32_t obj_blk = 0;
-    uint32_t b = parent.firstdirblock;
-    while (b != 0) {
-        auto r = read_block(b);
-        uint32_t base = 24;
-        while (base + 25 < bs_) {
-            uint32_t p = base + 25;
-            while (p < bs_ && r[p] != 0) p++;
-            int32_t nl = p - (base + 25);
-            if (nl >= 0 && r[base + 25] != 0) {
-                std::string n_str((char*)&r[base + 25], nl);
-                if (n_str == name) {
-                    obj_blk = b;
-                    break;
-                }
-                uint32_t cs = base + 25 + nl + 1;
-                uint32_t cp = cs;
-                while (cp < bs_ && r[cp] != 0) cp++;
-                uint32_t cl = cp - cs;
-                uint32_t tl = 25 + nl + 1 + cl + 1;
-                if (tl % 2 != 0) tl += 1;
-                base += tl;
-            } else {
-                break;
-            }
-        }
-        if (obj_blk != 0) break;
-        b = (r[16] << 24) | (r[17] << 16) | (r[18] << 8) | r[19];
-    }
-    
-    set_node(nodeno, obj_blk, 0, h16);
-    hash_insert(parent, nodeno, h16);
-    
-    touch_volume();
-}
-
-void SFSVolume::makedirs(const std::string& path) {
-    auto parts = split_path(path);
-    std::string cur = "";
-    for (const auto& seg : parts) {
-        if (!cur.empty()) cur += "/";
-        cur += seg;
-        try {
-            auto e = resolve(cur);
-            if (!e.is_dir()) throw SFSError("exists and is not a directory: " + cur);
-        } catch (const SFSError& e) {
-            if (std::string(e.what()).find("not found") != std::string::npos) {
-                mkdir(cur);
-            } else {
-                throw;
-            }
-        }
-    }
-}
-
-void SFSVolume::remove_object(const SFSEntry& parent, const SFSEntry& entry) {
-    auto raw = read_block(entry.objc_block);
-    uint32_t off = entry.objc_offset;
-    uint32_t size = 25 + entry.name.length() + 1 + entry.comment.length() + 1;
-    if (size % 2 != 0) size += 1;
-    
-    uint32_t end = 24;
-    while (end + 25 <= bs_) {
-        int32_t name_len = -1;
-        for (uint32_t i = end + 25; i < bs_; ++i) {
-            if (raw[i] == 0) { name_len = i - (end + 25); break; }
-        }
-        if (name_len < 0 || raw[end + 25] == 0) break;
-        
-        uint32_t comment_start = end + 25 + name_len + 1;
-        uint32_t cp = comment_start;
-        while (cp < bs_ && raw[cp] != 0) cp++;
-        uint32_t comment_len = cp - comment_start;
-        
-        uint32_t total_len = 25 + name_len + 1 + comment_len + 1;
-        if (total_len % 2 != 0) total_len += 1;
-        end += total_len;
-    }
-    
-    for (uint32_t i = off; i < end - size; ++i) {
-        raw[i] = raw[i + size];
-    }
-    for (uint32_t i = end - size; i < end; ++i) {
-        raw[i] = 0;
-    }
-    fix_checksum(raw, 0x4F424A43, entry.objc_block);
-    write_block(entry.objc_block, raw);
-    
-    if (end - size == 24 && entry.objc_block != parent.firstdirblock) {
-        uint32_t nxt = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-        uint32_t prev = (raw[20] << 24) | (raw[21] << 16) | (raw[22] << 8) | raw[23];
-        
-        if (prev != 0) {
-            auto praw = read_block(prev);
-            praw[16] = (nxt >> 24) & 0xFF; praw[17] = (nxt >> 16) & 0xFF; praw[18] = (nxt >> 8) & 0xFF; praw[19] = nxt & 0xFF;
-            fix_checksum(praw, 0x4F424A43, prev);
-            write_block(prev, praw);
-        }
-        if (nxt != 0) {
-            auto nraw = read_block(nxt);
-            nraw[20] = (prev >> 24) & 0xFF; nraw[21] = (prev >> 16) & 0xFF; nraw[22] = (prev >> 8) & 0xFF; nraw[23] = prev & 0xFF;
-            fix_checksum(nraw, 0x4F424A43, nxt);
-            write_block(nxt, nraw);
-        }
-        free_adminspace(entry.objc_block);
-    }
-}
-
-std::pair<uint32_t, uint32_t> SFSVolume::remove_extent(uint32_t key) {
-    auto extent_leaf_of = [&](uint32_t ekey) -> uint32_t {
-        uint32_t b = extentbnoderoot_;
-        int g = 0;
-        while (true) {
-            if (++g > MAX_CHAIN) throw SFSError("extent btree too deep");
-            auto r = read_block(b);
-            uint16_t nc = (r[12] << 8) | r[13];
-            uint8_t il = r[14];
-            uint8_t ns = r[15];
-            if (il) return b;
-            
-            for (int n = nc - 1; n >= 0; --n) {
-                uint32_t nk = (r[16 + n * ns] << 24) | (r[16 + n * ns + 1] << 16) | (r[16 + n * ns + 2] << 8) | r[16 + n * ns + 3];
-                if (n == 0 || ekey >= nk) {
-                    b = (r[16 + n * ns + 4] << 24) | (r[16 + n * ns + 5] << 16) | (r[16 + n * ns + 6] << 8) | r[16 + n * ns + 7];
-                    break;
-                }
-            }
-        }
-    };
-
-    auto patch_extent_field = [&](uint32_t ekey, std::optional<uint32_t> next_val, std::optional<uint32_t> prev_val) {
-        uint32_t b = extent_leaf_of(ekey);
-        auto r = read_block(b);
-        uint16_t nc = (r[12] << 8) | r[13];
-        uint8_t ns = r[15];
-        for (int n = 0; n < nc; ++n) {
-            uint32_t nk = (r[16 + n * ns] << 24) | (r[16 + n * ns + 1] << 16) | (r[16 + n * ns + 2] << 8) | r[16 + n * ns + 3];
-            if (nk == ekey) {
-                if (next_val) {
-                    uint32_t nv = *next_val;
-                    r[16 + n * ns + 4] = (nv >> 24) & 0xFF; r[16 + n * ns + 5] = (nv >> 16) & 0xFF; r[16 + n * ns + 6] = (nv >> 8) & 0xFF; r[16 + n * ns + 7] = nv & 0xFF;
-                }
-                if (prev_val) {
-                    uint32_t pv = *prev_val;
-                    r[16 + n * ns + 8] = (pv >> 24) & 0xFF; r[16 + n * ns + 9] = (pv >> 16) & 0xFF; r[16 + n * ns + 10] = (pv >> 8) & 0xFF; r[16 + n * ns + 11] = pv & 0xFF;
-                }
-                write_block(b, r);
-                return;
-            }
-        }
-        throw SFSError("extent not found for patch");
-    };
-
-    struct PathEntry {
-        uint32_t blk;
-        std::vector<uint8_t> raw;
-        uint32_t chosen;
-        uint8_t nodesize;
-        uint16_t nodecount;
-    };
-    std::vector<PathEntry> path;
-    uint32_t blk = extentbnoderoot_;
-    int guard = 0;
-    std::vector<uint8_t> raw;
-    uint16_t nodecount;
-    uint8_t nodesize;
-    
-    while (true) {
-        if (++guard > MAX_CHAIN) throw SFSError("extent btree too deep");
-        raw = read_block(blk);
-        nodecount = (raw[12] << 8) | raw[13];
-        uint8_t isleaf = raw[14];
-        nodesize = raw[15];
-        if (isleaf) break;
-        
-        uint32_t chosen = 0;
-        for (int n = nodecount - 1; n >= 0; --n) {
-            uint32_t nkey = (raw[16 + n * nodesize] << 24) | (raw[16 + n * nodesize + 1] << 16) | (raw[16 + n * nodesize + 2] << 8) | raw[16 + n * nodesize + 3];
-            if (n == 0 || key >= nkey) {
-                chosen = n;
-                break;
-            }
-        }
-        path.push_back({blk, raw, chosen, nodesize, nodecount});
-        blk = (raw[16 + chosen * nodesize + 4] << 24) | (raw[16 + chosen * nodesize + 5] << 16) | (raw[16 + chosen * nodesize + 6] << 8) | raw[16 + chosen * nodesize + 7];
-    }
-    
-    int found = -1;
-    for (int n = 0; n < nodecount; ++n) {
-        uint32_t nkey = (raw[16 + n * nodesize] << 24) | (raw[16 + n * nodesize + 1] << 16) | (raw[16 + n * nodesize + 2] << 8) | raw[16 + n * nodesize + 3];
-        if (nkey == key) { found = n; break; }
-    }
-    if (found < 0) throw SFSError("extent not found");
-    
-    uint32_t nxt = (raw[16 + found * nodesize + 4] << 24) | (raw[16 + found * nodesize + 5] << 16) | (raw[16 + found * nodesize + 6] << 8) | raw[16 + found * nodesize + 7];
-    uint32_t prv = (raw[16 + found * nodesize + 8] << 24) | (raw[16 + found * nodesize + 9] << 16) | (raw[16 + found * nodesize + 10] << 8) | raw[16 + found * nodesize + 11];
-    uint16_t blocks = (raw[16 + found * nodesize + 12] << 8) | raw[16 + found * nodesize + 13];
-    
-    uint32_t end = 16 + nodecount * nodesize;
-    uint32_t s = 16 + found * nodesize;
-    for (uint32_t i = s; i < end - nodesize; ++i) {
-        raw[i] = raw[i + nodesize];
-    }
-    for (uint32_t i = end - nodesize; i < end; ++i) {
-        raw[i] = 0;
-    }
-    raw[12] = ((nodecount - 1) >> 8) & 0xFF; raw[13] = (nodecount - 1) & 0xFF;
-    write_block(blk, raw);
-    
-    while (nodecount - 1 == 0 && !path.empty()) {
-        uint32_t child = blk;
-        auto p = path.back(); path.pop_back();
-        blk = p.blk;
-        raw = p.raw;
-        nodesize = p.nodesize;
-        nodecount = p.nodecount;
-        
-        for (int n = 0; n < nodecount; ++n) {
-            uint32_t nchild = (raw[16 + n * nodesize + 4] << 24) | (raw[16 + n * nodesize + 5] << 16) | (raw[16 + n * nodesize + 6] << 8) | raw[16 + n * nodesize + 7];
-            if (nchild == child) {
-                uint32_t cend = 16 + nodecount * nodesize;
-                uint32_t cs = 16 + n * nodesize;
-                for (uint32_t i = cs; i < cend - nodesize; ++i) raw[i] = raw[i + nodesize];
-                for (uint32_t i = cend - nodesize; i < cend; ++i) raw[i] = 0;
-                raw[12] = ((nodecount - 1) >> 8) & 0xFF; raw[13] = (nodecount - 1) & 0xFF;
-                write_block(blk, raw);
-                break;
-            }
-        }
-        free_adminspace(child);
-        nodecount -= 1;
-    }
-    
-    if (prv != 0) patch_extent_field(prv, nxt, std::nullopt);
-    if (nxt != 0) patch_extent_field(nxt, std::nullopt, prv);
-    
-    return {nxt, blocks};
-}
-
-void SFSVolume::delete_file_data(const SFSEntry& entry) {
-    uint32_t key = entry.data;
-    int guard = 0;
-    while (key != 0) {
-        if (++guard > MAX_CHAIN) throw SFSError("cyclic extent chain");
-        auto [nxt, blocks] = remove_extent(key);
-        mark_space(key, blocks, true);
-        key = nxt;
-    }
-}
-
-void SFSVolume::delete_by_name(const SFSEntry& parent, const std::string& name, bool recursive) {
-    auto kids = dir_entries(parent);
-    auto it = std::find_if(kids.begin(), kids.end(), [&](const SFSEntry& e) {
-        if (case_sensitive_) return e.name == name;
-        std::string a = e.name; std::transform(a.begin(), a.end(), a.begin(), ::toupper);
-        std::string b = name; std::transform(b.begin(), b.end(), b.begin(), ::toupper);
-        return a == b;
-    });
-    if (it == kids.end()) throw SFSError("entry not found: " + name);
-    SFSEntry entry = *it;
-    
-    if (entry.is_dir()) {
-        auto subkids = dir_entries(entry);
-        if (!subkids.empty() && !recursive) throw SFSError("directory not empty: " + entry.name);
-        while (!subkids.empty()) {
-            delete_by_name(entry, subkids[0].name, true);
-            auto new_kids = dir_entries(parent);
-            auto it2 = std::find_if(new_kids.begin(), new_kids.end(), [&](const SFSEntry& e) { return e.name == entry.name; });
-            if (it2 == new_kids.end()) break;
-            entry = *it2;
-            subkids = dir_entries(entry);
-        }
-        
-        uint32_t blk = entry.firstdirblock;
-        int guard = 0;
-        while (blk != 0 && guard < MAX_CHAIN) {
-            guard++;
-            auto raw = read_block(blk);
-            uint32_t nxt = (raw[16] << 24) | (raw[17] << 16) | (raw[18] << 8) | raw[19];
-            free_adminspace(blk);
-            blk = nxt;
-        }
-        if (entry.hashtable != 0) {
-            free_adminspace(entry.hashtable);
-        }
-    } else if (entry.is_file()) {
-        delete_file_data(entry);
-    } else if (entry.is_link() && entry.data != 0) {
-        free_adminspace(entry.data);
-    }
-    
-    hash_remove(parent, entry);
-    free_objectnode(entry.objectnode);
-    remove_object(parent, entry);
-}
-
-void SFSVolume::delete_path(const std::string& path, bool recursive) {
-    require_writable();
-    auto [parent, name] = split_parent(path);
-    if (name.empty()) throw SFSError("cannot delete root directory");
-    delete_by_name(parent, name, recursive);
-    touch_volume();
-}
-
-CheckReport SFSVolume::check(bool deep) {
-    CheckReport rep;
-    rep.ok = true;
-    
-    int n_files = 0, n_dirs = 0;
-    std::unordered_set<uint32_t> seen;
-    
-    try {
-        walk("", [&](const std::string& prefix, const SFSEntry& e) {
-            std::string path = (prefix.empty() ? "" : prefix + "/") + e.name_str();
-            if (seen.count(e.objectnode) && !e.is_link()) {
-                rep.errors.push_back(path + ": objectnode " + std::to_string(e.objectnode) + " reused");
-            }
-            seen.insert(e.objectnode);
-            
-            if (e.is_dir()) {
-                n_dirs++;
-            } else if (e.is_file()) {
-                n_files++;
-                try {
-                    uint32_t remaining = e.size;
-                    uint32_t key = e.data;
-                    // uint64_t total_extent_blocks = 0;
-                    
-                    int guard = 0;
-                    while (remaining > 0) {
-                        if (++guard > MAX_CHAIN) throw SFSError("cyclic extent");
-                        auto [nxt, blocks] = find_extent(key);
-                        if (nxt + blocks > total_) throw SFSError("data run out of volume");
-                        uint32_t chunk_bytes = blocks * bs_;
-                        uint32_t consume = std::min<uint32_t>(remaining, chunk_bytes);
-                        remaining -= consume;
-                        key += blocks;
-                        // total_extent_blocks += blocks;
-                    }
-                    if (deep) {
-                        read_data(e, [](std::span<const uint8_t>){});
-                    }
-                } catch (const std::exception& ex) {
-                    rep.errors.push_back(path + ": " + ex.what());
-                }
-            }
-        });
-    } catch (const std::exception& ex) {
-        rep.errors.push_back(std::string("tree walk aborted: ") + ex.what());
-    }
-    
-    rep.files = n_files;
-    rep.dirs = n_dirs;
-    rep.used_blocks = totalblocks_ - freeblocks_;
-    rep.ok = rep.errors.empty();
-    
-    return rep;
+    return dos_type_to_str(dos_type_ >> 8 == 0x534653 && !total_ ? dos_type_ : v_.root_id);
 }
 
 VolumeInfo SFSVolume::get_info() const {
     VolumeInfo info;
     info.label = label_;
-    info.dos_type = dos_type_str();
     info.filesystem = "SFS";
-    info.total_blocks = totalblocks_;
-    info.free_blocks = freeblocks_;
-    info.used_blocks = totalblocks_ > freeblocks_ ? totalblocks_ - freeblocks_ : 0;
+    info.dos_type = dos_type_str();
     info.block_size = bs_;
-    info.free_bytes = (uint64_t)freeblocks_ * bs_;
+    info.total_blocks = total_;
+    info.free_blocks = freeblocks_;
+    info.free_bytes = uint64_t(freeblocks_) * bs_;
+    info.used_blocks = total_ - std::min(total_, freeblocks_);
     info.root_block = 0;
     info.read_only = read_only_;
     return info;
 }
-} // namespace amidisk
 
+// ===================================================================== format
+void SFSVolume::format(const std::string& name, uint32_t dos_type) {
+    if (blkdev_->is_read_only()) throw SFSError("SFS volume is read-only");
+    const std::string label = name.substr(0, MAX_NAME);
+    for (unsigned char c : label)
+        if (c == ':' || c == '/' || c < 32 || (c >= 0x7F && c <= 0x9F))
+            throw SFSError("invalid volume name");
+    if (label.empty()) throw SFSError("invalid volume name");
+    uint32_t dt = dos_type ? dos_type : (dos_type_ ? dos_type_ : DOSTYPE_SFS0);
+    reset_state();
+    total_ = 0;
+    v_ = variant_for(dt);
+    dos_type_ = dt;
+    const uint32_t sector = blkdev_->sector_size();
+    spb_ = format_spb_;
+    if (uint64_t(sector) * spb_ > 65536 || (spb_ & (spb_ - 1))) throw SFSError("invalid SFS block size");
+    bs_ = sector * spb_;
+    const uint32_t bs = bs_;
+    const uint64_t total64 = blkdev_->num_blocks() / spb_;
+    const uint32_t R = reserved_start_, P = reserved_end_;
+    const uint64_t bits_per = uint64_t(bs - 12) * 8;
+    const uint64_t nb64 = (total64 + bits_per - 1) / bits_per;
+    if (total64 < uint64_t(R) + ADMIN_AREA + nb64 + P + DATA_RESERVE)
+        throw SFSError("partition too small for SFS");
+    if (total64 > std::min<uint64_t>(1ULL << (32 - node_shift()), 0xFFFFFFFFULL))
+        throw SFSError("partition too large for SFS");
+    const uint32_t total = uint32_t(total64), nb = uint32_t(nb64);
+    total_ = total;
+    case_sensitive_ = false;
+    const uint32_t stamp = uint32_t(now());
+    const uint64_t start = blkdev_->start_byte();
+    const uint64_t end = start + blkdev_->num_blocks() * sector;
+    const uint16_t rec_hash = hash(".recycled");
+
+    auto block = [&](uint32_t id, uint32_t own) {
+        Buf raw(bs, 0);
+        put32(raw, 0, id);
+        put32(raw, 8, own);
+        return raw;
+    };
+    auto put = [&](uint32_t blk, Buf& raw) {
+        seal(raw);
+        write_raw(blk, raw);
+    };
+    auto set_node_slot = [](Buf& raw, uint32_t off, uint32_t data, uint16_t h) {
+        put32(raw, off, data);
+        put32(raw, off + 4, 0);
+        put16(raw, off + 8, h);
+    };
+
+    Buf admc = block(ADMC_ID, R);
+    admc[20] = ADMIN_AREA;
+    put32(admc, 24, R);
+    put32(admc, 28, 0xFE000000);
+    put(R, admc);
+
+    Buf objc = block(OBJC_ID, R + 1);
+    Buf rec = build_record(label, ROOTNODE, 0x0F, R + 2, R + 6, stamp, OTYPE_DIR, "");
+    meta::put_bytes(objc, OBJC_FIRST, rec.data(), rec.size());
+    put32(objc, bs - ROOTINFO_SIZE + 8, total - ADMIN_AREA - R - P - nb);
+    put32(objc, bs - ROOTINFO_SIZE + 12, stamp);
+    put(R + 1, objc);
+
+    Buf htab = block(HTAB_ID, R + 2);
+    put32(htab, 12, ROOTNODE);
+    put32(htab, 16 + 4 * (rec_hash % ((bs - 16) / 4)), RECYCLEDNODE);
+    put(R + 2, htab);
+
+    Buf trok = block(TROK_ID, R + 3);
+    put(R + 3, trok);
+
+    Buf bndc = block(BNDC_ID, R + 4);
+    put16(bndc, 12, 0);
+    bndc[14] = 1;
+    bndc[15] = uint8_t(v_.leaf_size);
+    put(R + 4, bndc);
+
+    Buf ndc = block(NODC_ID, R + 5);
+    put32(ndc, 12, 1);
+    put32(ndc, 16, 1);
+    set_node_slot(ndc, 20, R + 1, 0);
+    set_node_slot(ndc, 30, R + 6, rec_hash);
+    for (uint32_t node = 3; node < 7; ++node) set_node_slot(ndc, 20 + (node - 1) * 10, RESERVED_NODE, 0);
+    put(R + 5, ndc);
+
+    Buf recy = block(OBJC_ID, R + 6);
+    put32(recy, 12, ROOTNODE);
+    rec = build_record(".recycled", RECYCLEDNODE, 0x0C, 0, 0, stamp,
+                       OTYPE_DIR | OTYPE_QUICKDIR | OTYPE_UNDELETABLE | OTYPE_HIDDEN, "");
+    meta::put_bytes(recy, OBJC_FIRST, rec.data(), rec.size());
+    put(R + 6, recy);
+
+    const uint64_t first_free = uint64_t(R) + ADMIN_AREA + nb, end_free = total - P;
+    for (uint32_t i = 0; i < nb; ++i) {
+        const uint64_t lo = i * bits_per;
+        Buf bm = block(BTMP_ID, R + ADMIN_AREA + i);
+        const uint64_t a = first_free > lo ? first_free - lo : 0;
+        const uint64_t b = end_free > lo ? std::min(end_free - lo, bits_per) : 0;
+        for (uint64_t bit = a; bit < b; ++bit) bm[12 + bit / 8] |= uint8_t(0x80 >> (bit % 8));
+        put(R + ADMIN_AREA + i, bm);
+    }
+
+    for (uint32_t blk : {0u, total - 1}) {
+        Buf root = block(v_.root_id, blk);
+        put16(root, 12, v_.version);
+        put32(root, 16, stamp);
+        root[20] = ROOTBITS_RECYCLED;
+        put64(root, 32, start);
+        put64(root, 40, end);
+        put32(root, 48, total);
+        put32(root, 52, bs);
+        put32(root, 96, R + ADMIN_AREA);
+        put32(root, 100, R);
+        put32(root, 104, R + 1);
+        put32(root, 108, R + 4);
+        put32(root, 112, R + 5);
+        put(blk, root);
+    }
+    blkdev_->flush();
+    open();
+}
+
+// ==================================================================== records
+SFSVolume::Buf SFSVolume::build_record(const std::string& name, uint32_t node, uint32_t protect_disk,
+                                       uint32_t data, uint64_t size_or_dirblock, uint32_t secs,
+                                       uint8_t bits, const std::string& comment, uint16_t uid,
+                                       uint16_t gid) const {
+    Buf raw(v_.hdr, 0);
+    put16(raw, 0, uid);
+    put16(raw, 2, gid);
+    put32(raw, 4, node);
+    put32(raw, 8, protect_disk);
+    put32(raw, 12, data);
+    if (!(bits & OTYPE_DIR) && v_.v2) {
+        put16(raw, 16, uint16_t(size_or_dirblock >> 32));
+        put32(raw, 18, uint32_t(size_or_dirblock));
+    } else {
+        put32(raw, 16, uint32_t(size_or_dirblock));
+    }
+    put32(raw, v_.date_off, secs);
+    raw[v_.bits_off] = bits;
+    raw.insert(raw.end(), name.begin(), name.end());
+    raw.push_back(0);
+    raw.insert(raw.end(), comment.begin(), comment.end());
+    raw.push_back(0);
+    if (raw.size() & 1) raw.push_back(0);
+    return raw;
+}
+
+std::vector<SFSVolume::Record> SFSVolume::records(uint32_t blk) {
+    Block raw = get(blk, OBJC_ID);
+    const Buf& b = *raw;
+    std::vector<Record> out;
+    size_t off = OBJC_FIRST;
+    const size_t limit = bs_ - (v_.hdr + 1) - 2;
+    while (off < limit && b[off + v_.hdr]) {
+        Record r;
+        SFSEntry& e = r.entry;
+        e.objc_block = blk;
+        e.objc_offset = uint32_t(off);
+        e.uid = be16(b, off);
+        e.gid = be16(b, off + 2);
+        e.objectnode = be32(b, off + 4);
+        e.protect = be32(b, off + 8) ^ 0x0F;
+        const uint32_t a = be32(b, off + 12);
+        e.bits = b[off + v_.bits_off];
+        e.secs = be32(b, off + v_.date_off);
+        if ((e.bits & OTYPE_DIR) && !(e.bits & OTYPE_LINK)) {
+            e.hashtable = a;
+            e.firstdirblock = be32(b, off + 16);
+        } else {
+            e.data = a;
+            e.size = v_.v2 ? (uint64_t(be16(b, off + 16)) << 32) | be32(b, off + 18)
+                           : be32(b, off + 16);
+        }
+        const auto name_at = b.begin() + off + v_.hdr;
+        const auto end = std::find(name_at, b.end(), uint8_t(0));
+        const auto end2 = end == b.end() ? b.end() : std::find(end + 1, b.end(), uint8_t(0));
+        if (end2 == b.end())
+            throw SFSError("unterminated object record in block " + std::to_string(blk));
+        e.name.assign(name_at, end);
+        e.comment.assign(end + 1, end2);
+        size_t length = size_t(end2 - b.begin()) + 1 - off;
+        length += length & 1;
+        r.length = uint32_t(length);
+        out.push_back(std::move(r));
+        off += length;
+    }
+    return out;
+}
+
+std::vector<uint32_t> SFSVolume::containers(uint32_t first) {
+    std::vector<uint32_t> out;
+    std::unordered_set<uint32_t> seen;
+    for (uint32_t blk = first; blk; blk = be32(*get(blk, OBJC_ID), 16)) {
+        if (!seen.insert(blk).second)
+            throw SFSError("cyclic SFS object container chain at " + std::to_string(blk));
+        out.push_back(blk);
+    }
+    return out;
+}
+
+std::vector<SFSEntry> SFSVolume::dir_entries(const SFSEntry& dir) {
+    std::vector<SFSEntry> out;
+    for (uint32_t blk : containers(dir.firstdirblock))
+        for (Record& r : records(blk)) out.push_back(std::move(r.entry));
+    return out;
+}
+
+SFSEntry SFSVolume::entry_of(uint32_t node) {
+    const uint32_t blk = get_node(node).data;
+    for (Record& r : records(blk))
+        if (r.entry.objectnode == node) return r.entry;
+    throw SFSError("object " + std::to_string(node) + " is not in its container " +
+                   std::to_string(blk));
+}
+
+// ====================================================================== paths
+std::string SFSVolume::key(const std::string& name) const {
+    if (case_sensitive_) return name;
+    std::string out = name;
+    for (char& c : out) c = char(upper_char(uint8_t(c), true));
+    return out;
+}
+
+SFSVolume::Names& SFSVolume::dir_names(const SFSEntry& dir) {
+    auto it = names_.find(dir.objectnode);
+    if (it != names_.end()) return it->second;
+    Names names;
+    for (const SFSEntry& e : dir_entries(dir)) names[key(e.name)] = e.objectnode;
+    return names_[dir.objectnode] = std::move(names);
+}
+
+std::optional<SFSEntry> SFSVolume::lookup(const SFSEntry& dir, const std::string& name) {
+    Names& names = dir_names(dir);
+    auto it = names.find(key(name));
+    if (it == names.end()) return std::nullopt;
+    return entry_of(it->second);
+}
+
+SFSEntry SFSVolume::resolve(const std::string& path) {
+    if (!total_) throw SFSError("SFS volume is not open");
+    SFSEntry cur = root_entry();
+    for (const std::string& seg : meta::split_path(path)) {
+        if (!cur.is_dir() || cur.is_link()) throw SFSError("'" + cur.name + "' is not a directory");
+        auto next = lookup(cur, seg);
+        if (!next) throw SFSError("path not found: " + path);
+        cur = std::move(*next);
+    }
+    return cur;
+}
+
+std::vector<Entry> SFSVolume::list_dir(const std::string& path) {
+    const SFSEntry dir = resolve(path);
+    if (!dir.is_dir()) throw SFSError("not a directory");
+    auto all = dir_entries(dir);
+    std::stable_sort(all.begin(), all.end(), [](const SFSEntry& a, const SFSEntry& b) {
+        return meta::ascii_lower(a.name) < meta::ascii_lower(b.name);
+    });
+    std::vector<Entry> out;
+    out.reserve(all.size());
+    for (const SFSEntry& e : all) {
+        Entry gen;
+        gen.name.assign(e.name.begin(), e.name.end());
+        gen.comment.assign(e.comment.begin(), e.comment.end());
+        gen.type = e.is_link() ? 3 : (e.is_dir() ? 2 : 1);
+        gen.size = e.is_file() ? e.size : 0;
+        gen.blk = e.objectnode;
+        gen.protect = e.protect;
+        gen.mtime_unix = meta::to_unix(e.secs);
+        out.push_back(std::move(gen));
+    }
+    return out;
+}
+
+void SFSVolume::walk(const std::string& path,
+                     std::function<void(const std::string&, const SFSEntry&)> callback) {
+    SFSEntry start = resolve(path);
+    if (!start.is_dir()) throw SFSError("not a directory");
+    const auto parts = meta::split_path(path);
+    std::vector<std::pair<std::string, SFSEntry>> stack{{meta::join_path(parts, parts.size()), start}};
+    std::unordered_set<uint32_t> seen;
+    while (!stack.empty()) {
+        auto [prefix, dir] = std::move(stack.back());
+        stack.pop_back();
+        if (!seen.insert(dir.objectnode).second)
+            throw SFSError("directory loop at object " + std::to_string(dir.objectnode));
+        for (const SFSEntry& e : dir_entries(dir)) {
+            callback(prefix, e);
+            if (e.is_dir() && !e.is_link())
+                stack.emplace_back(prefix.empty() ? e.name : prefix + "/" + e.name, e);
+        }
+    }
+}
+
+// =============================================================== object nodes
+SFSVolume::NodePos SFSVolume::node_descend(uint32_t node) {
+    const uint32_t shift = node_shift();
+    const uint32_t leafcap = (bs_ - 20) / 10, idxcap = (bs_ - 20) / 4;
+    NodePos pos{{}, objectnoderoot_, 0};
+    for (int depth = 0; depth < 32; ++depth) {
+        Block raw = get(pos.blk, NODC_ID);
+        const uint32_t first = be32(*raw, 12), nodes = be32(*raw, 16);
+        if (node < first || !nodes) break;
+        if (nodes == 1) {
+            if (node - first >= leafcap) break;
+            pos.off = 20 + (node - first) * 10;
+            return pos;
+        }
+        const uint32_t slot = (node - first) / nodes;
+        if (slot >= idxcap) break;
+        const uint32_t ptr = be32(*raw, 20 + slot * 4);
+        if (!ptr) break;
+        pos.path.push_back({pos.blk, slot});
+        pos.blk = ptr >> shift;
+    }
+    throw SFSError("object node " + std::to_string(node) + " not present in the node tree");
+}
+
+SFSVolume::Node SFSVolume::get_node(uint32_t node) {
+    const NodePos pos = node_descend(node);
+    Block raw = get(pos.blk, NODC_ID);
+    return {be32(*raw, pos.off), be32(*raw, pos.off + 4), be16(*raw, pos.off + 8)};
+}
+
+void SFSVolume::set_node(uint32_t node, const Node& value) {
+    const NodePos pos = node_descend(node);
+    Block raw = mod(pos.blk, NODC_ID);
+    put32(*raw, pos.off, value.data);
+    put32(*raw, pos.off + 4, value.next);
+    put16(*raw, pos.off + 8, value.hash);
+}
+
+uint32_t SFSVolume::alloc_node(uint32_t data) {
+    const uint32_t shift = node_shift();
+    const uint32_t leafcap = (bs_ - 20) / 10, idxcap = (bs_ - 20) / 4;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uint32_t blk = objectnoderoot_;
+        std::vector<Step> path;
+        Block raw;
+        uint32_t first = 0;
+        bool full_index = false;
+        for (int depth = 0;; ++depth) {
+            if (depth > 32) throw SFSError("object node tree too deep");
+            raw = get(blk, NODC_ID);
+            first = be32(*raw, 12);
+            const uint32_t nodes = be32(*raw, 16);
+            if (nodes == 1) break;
+            if (!nodes) throw SFSError("object node index covers nothing");
+            uint32_t slot = idxcap, ptr = 0;
+            for (uint32_t i = 0; i < idxcap; ++i) {
+                const uint32_t p = be32(*raw, 20 + i * 4);
+                if (p && !(p & 1)) {
+                    slot = i;
+                    ptr = p;
+                    break;
+                }
+            }
+            if (slot == idxcap) {
+                for (uint32_t i = 0; i < idxcap; ++i)
+                    if (!be32(*raw, 20 + i * 4)) {
+                        slot = i;
+                        break;
+                    }
+                if (slot == idxcap) {
+                    full_index = true;
+                    break;
+                }
+                const uint32_t child = alloc_admin();
+                Block c = fresh(child, NODC_ID);
+                put32(*c, 12, first + slot * nodes);
+                put32(*c, 16, nodes == leafcap ? 1 : nodes / idxcap);
+                ptr = child << shift;
+                put32(*mod(blk, NODC_ID), 20 + slot * 4, ptr);
+            }
+            path.push_back({blk, slot});
+            blk = ptr >> shift;
+        }
+        if (!full_index) {
+            uint32_t chosen = leafcap, free_count = 0;
+            for (uint32_t i = 0; i < leafcap; ++i)
+                if (!be32(*raw, 20 + i * 10)) {
+                    if (chosen == leafcap) chosen = i;
+                    ++free_count;
+                }
+            if (chosen != leafcap) {
+                Block leaf = mod(blk, NODC_ID);
+                put32(*leaf, 20 + chosen * 10, data);
+                put32(*leaf, 24 + chosen * 10, 0);
+                put16(*leaf, 28 + chosen * 10, 0);
+                if (free_count == 1) mark_node_full(path);
+                return first + chosen;
+            }
+            mark_node_full(path);
+            if (!path.empty()) continue;
+        }
+        add_node_level();
+    }
+    throw SFSError("object node tree is full");
+}
+
+void SFSVolume::mark_node_full(const std::vector<Step>& path) {
+    const uint32_t idxcap = (bs_ - 20) / 4;
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+        Block raw = mod(it->blk, NODC_ID);
+        put32(*raw, 20 + it->index * 4, be32(*raw, 20 + it->index * 4) | 1);
+        for (uint32_t i = 0; i < idxcap; ++i)
+            if (!(be32(*raw, 20 + i * 4) & 1)) return;
+    }
+}
+
+void SFSVolume::add_node_level() {
+    const uint32_t leafcap = (bs_ - 20) / 10, idxcap = (bs_ - 20) / 4;
+    const Buf old = *get(objectnoderoot_, NODC_ID);
+    const uint32_t copy = alloc_admin();
+    Block raw = fresh(copy, NODC_ID);
+    std::copy(old.begin() + 12, old.end(), raw->begin() + 12);
+    const uint32_t first = be32(old, 12), nodes = be32(old, 16);
+    raw = mod(objectnoderoot_, NODC_ID);
+    meta::clear_range(*raw, 12, bs_ - 12);
+    put32(*raw, 12, first);
+    put32(*raw, 16, nodes == 1 ? leafcap : nodes * idxcap);
+    put32(*raw, 20, (copy << node_shift()) | 1);
+}
+
+void SFSVolume::free_node(uint32_t node) {
+    const NodePos pos = node_descend(node);
+    Block raw = mod(pos.blk, NODC_ID);
+    put32(*raw, pos.off, 0);
+    const uint32_t leafcap = (bs_ - 20) / 10;
+    uint32_t free_count = 0;
+    for (uint32_t i = 0; i < leafcap; ++i)
+        if (!be32(*raw, 20 + i * 10)) ++free_count;
+    if (free_count == 1) {
+        for (auto it = pos.path.rbegin(); it != pos.path.rend(); ++it) {
+            Block iraw = mod(it->blk, NODC_ID);
+            const uint32_t ptr = be32(*iraw, 20 + it->index * 4);
+            if (!(ptr & 1)) break;
+            put32(*iraw, 20 + it->index * 4, ptr & ~1u);
+        }
+    }
+    if (free_count == leafcap) {
+        uint32_t child = pos.blk;
+        for (auto it = pos.path.rbegin(); it != pos.path.rend(); ++it) {
+            free_admin(child);
+            Block iraw = mod(it->blk, NODC_ID);
+            put32(*iraw, 20 + it->index * 4, 0);
+            if (std::any_of(iraw->begin() + 20, iraw->end(), [](uint8_t c) { return c != 0; })) break;
+            child = it->blk;
+            if (child == objectnoderoot_) break;
+        }
+    }
+}
+
+// =============================================================== bitmap/admin
+uint32_t SFSVolume::bitmap_count() const {
+    const uint64_t bits_per = uint64_t(bs_ - 12) * 8;
+    return uint32_t((total_ + bits_per - 1) / bits_per);
+}
+
+// Visit maximal runs of free blocks starting with the bitmap block that holds
+// `start`, wrapping around once; stops when `visit` returns false.
+void SFSVolume::free_runs(uint32_t start, const std::function<bool(uint32_t, uint32_t)>& visit) {
+    const uint32_t bits_per = (bs_ - 12) * 8;
+    const uint32_t nb = bitmap_count();
+    const uint32_t first = std::min(start / bits_per, nb - 1);
+    uint64_t run_start = 0, run_len = 0;
+    auto emit = [&]() {
+        const bool more = visit(uint32_t(run_start), uint32_t(run_len));
+        run_len = 0;
+        return more;
+    };
+    for (uint32_t n = 0; n < nb; ++n) {
+        const uint32_t i = (first + n) % nb;
+        Block raw = get(bitmapbase_ + i, BTMP_ID);
+        const uint64_t base = uint64_t(i) * bits_per;
+        if (run_len && run_start + run_len != base && !emit()) return;
+        uint32_t bit = 0;
+        bool any = false;
+        while (bit < bits_per) {
+            const size_t byte = 12 + bit / 8;
+            if (!(bit % 8) && (*raw)[byte] == 0) {
+                bit += 8;
+                continue;
+            }
+            if (!((*raw)[byte] & (0x80 >> (bit % 8)))) {
+                ++bit;
+                continue;
+            }
+            const uint64_t a = base + bit;
+            if (run_len && run_start + run_len == a) {
+                ++run_len;
+            } else {
+                if (run_len && !emit()) return;
+                run_start = a;
+                run_len = 1;
+            }
+            any = true;
+            ++bit;
+        }
+        if (!any && run_len && !emit()) return;
+    }
+    if (run_len) emit();
+}
+
+void SFSVolume::mark(uint32_t start, uint32_t count, bool free) {
+    const uint32_t bits_per = (bs_ - 12) * 8;
+    if (uint64_t(start) + count > total_)
+        throw SFSError("block range " + std::to_string(start) + "+" + std::to_string(count) +
+                       " outside the volume");
+    uint32_t pos = start, left = count;
+    while (left) {
+        const uint32_t i = pos / bits_per, off = pos % bits_per;
+        const uint32_t n = std::min(left, bits_per - off);
+        Block raw = mod(bitmapbase_ + i, BTMP_ID);
+        for (uint32_t bit = off; bit < off + n; ++bit) {
+            uint8_t& byte = (*raw)[12 + bit / 8];
+            const uint8_t mask = uint8_t(0x80 >> (bit % 8));
+            if (((byte & mask) != 0) == free)
+                throw SFSError("block " + std::to_string(i * bits_per + bit) +
+                               (free ? " freed twice" : " allocated twice"));
+            byte ^= mask;
+        }
+        pos += n;
+        left -= n;
+    }
+    freeblocks_ = free ? freeblocks_ + count : freeblocks_ - count;
+}
+
+std::vector<SFSVolume::Run> SFSVolume::alloc_data(uint64_t count) {
+    if (count + DATA_RESERVE > freeblocks_)
+        throw SFSError("disk full: need " + std::to_string(count) + " blocks, " +
+                       std::to_string(freeblocks_) + " free");
+    std::vector<Run> runs;
+    uint64_t left = count;
+    free_runs(rover_, [&](uint32_t start, uint32_t length) {
+        const uint32_t n = uint32_t(std::min<uint64_t>(length, left));
+        runs.push_back({start, n});
+        left -= n;
+        return left != 0;
+    });
+    if (left || runs.empty()) throw SFSError("disk full: bitmap holds fewer free blocks than counted");
+    for (const Run& r : runs) mark(r.start, r.count, false);
+    rover_ = runs.back().start + runs.back().count;
+    return runs;
+}
+
+std::vector<uint32_t> SFSVolume::admin_containers() {
+    std::vector<uint32_t> out;
+    std::unordered_set<uint32_t> seen;
+    for (uint32_t blk = adminspacecontainer_; blk; blk = be32(*get(blk, ADMC_ID), 12)) {
+        if (!seen.insert(blk).second) throw SFSError("cyclic admin space chain");
+        out.push_back(blk);
+    }
+    return out;
+}
+
+uint32_t SFSVolume::alloc_admin() {
+    const uint32_t entries = (bs_ - 24) / 8;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint32_t last = 0, empty_blk = 0, empty_index = 0;
+        for (uint32_t cblk : admin_containers()) {
+            Block raw = get(cblk, ADMC_ID);
+            for (uint32_t i = 0; i < entries; ++i) {
+                const uint32_t space = be32(*raw, 24 + i * 8), bits = be32(*raw, 28 + i * 8);
+                if (!space) {
+                    if (!empty_blk) {
+                        empty_blk = cblk;
+                        empty_index = i;
+                    }
+                } else if (bits != 0xFFFFFFFF) {
+                    uint32_t bit = 0;
+                    while (bits & (0x80000000u >> bit)) ++bit;
+                    put32(*mod(cblk, ADMC_ID), 28 + i * 8, bits | (0x80000000u >> bit));
+                    return space + bit;
+                }
+            }
+            last = cblk;
+        }
+        if (!last) throw SFSError("no admin space container");
+        uint32_t area = 0;
+        bool found = false;
+        free_runs(0, [&](uint32_t start, uint32_t length) {
+            if (length < ADMIN_AREA) return true;
+            area = start;
+            found = true;
+            return false;
+        });
+        if (!found || freeblocks_ < ADMIN_AREA) throw SFSError("disk full: no room for a new admin area");
+        mark(area, ADMIN_AREA, false);
+        if (empty_blk) {
+            Block raw = mod(empty_blk, ADMC_ID);
+            put32(*raw, 24 + empty_index * 8, area);
+            put32(*raw, 28 + empty_index * 8, 0);
+        } else {
+            put32(*mod(last, ADMC_ID), 12, area);
+            Block raw = fresh(area, ADMC_ID);
+            put32(*raw, 16, last);
+            (*raw)[20] = ADMIN_AREA;
+            put32(*raw, 24, area);
+            put32(*raw, 28, 0x80000000u);
+        }
+    }
+    throw SFSError("cannot allocate an admin block");
+}
+
+void SFSVolume::free_admin(uint32_t blk) {
+    const uint32_t entries = (bs_ - 24) / 8;
+    for (uint32_t cblk : admin_containers()) {
+        Block raw = get(cblk, ADMC_ID);
+        for (uint32_t i = 0; i < entries; ++i) {
+            const uint32_t space = be32(*raw, 24 + i * 8), bits = be32(*raw, 28 + i * 8);
+            if (space && space <= blk && blk - space < ADMIN_AREA) {
+                put32(*mod(cblk, ADMC_ID), 28 + i * 8, bits & ~(0x80000000u >> (blk - space)));
+                return;
+            }
+        }
+    }
+    throw SFSError("block " + std::to_string(blk) + " is not in any admin area");
+}
+
+// =============================================================== extent tree
+SFSVolume::BHead SFSVolume::bhead(uint32_t blk) {
+    Block raw = get(blk, BNDC_ID);
+    const uint32_t count = be16(*raw, 12);
+    const bool leaf = (*raw)[14] != 0;
+    const uint32_t size = (*raw)[15];
+    if (size != (leaf ? v_.leaf_size : 8) || 16 + uint64_t(count) * size > bs_)
+        throw SFSError("bad extent tree node " + std::to_string(blk));
+    return {raw, count, leaf, size};
+}
+
+uint32_t SFSVolume::bpick(const Buf& raw, uint32_t count, uint32_t size, uint32_t key) {
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        if (be32(raw, 16 + size_t(mid) * size) <= key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo ? lo - 1 : 0;
+}
+
+SFSVolume::BPos SFSVolume::bdescend(uint32_t key) {
+    BPos pos{{}, extentbnoderoot_, -1};
+    for (int depth = 0; depth < 32; ++depth) {
+        const BHead h = bhead(pos.blk);
+        if (h.leaf) {
+            if (h.count) {
+                const uint32_t i = bpick(*h.raw, h.count, h.size, key);
+                if (be32(*h.raw, 16 + size_t(i) * h.size) == key) pos.index = int(i);
+            }
+            return pos;
+        }
+        if (!h.count) throw SFSError("empty extent index node " + std::to_string(pos.blk));
+        const uint32_t i = bpick(*h.raw, h.count, h.size, key);
+        pos.path.push_back({pos.blk, i});
+        pos.blk = be32(*h.raw, 16 + size_t(i) * h.size + 4);
+    }
+    throw SFSError("extent tree too deep");
+}
+
+SFSVolume::Extent SFSVolume::extent(uint32_t key) {
+    const BPos pos = bdescend(key);
+    if (pos.index < 0) throw SFSError("SFS extent for block " + std::to_string(key) + " not found");
+    const BHead h = bhead(pos.blk);
+    const size_t off = 16 + size_t(pos.index) * h.size;
+    return {be32(*h.raw, off + 4), be32(*h.raw, off + 8),
+            v_.v2 ? be32(*h.raw, off + 12) : be16(*h.raw, off + 12)};
+}
+
+void SFSVolume::extent_insert(uint32_t key, uint32_t next, uint32_t prev, uint32_t blocks) {
+    Buf entry(v_.leaf_size, 0);
+    put32(entry, 0, key);
+    put32(entry, 4, next);
+    put32(entry, 8, prev);
+    if (v_.v2) put32(entry, 12, blocks);
+    else put16(entry, 12, uint16_t(blocks));
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const BPos pos = bdescend(key);
+        if (pos.index >= 0) throw SFSError("extent " + std::to_string(key) + " already exists");
+        const BHead h = bhead(pos.blk);
+        if (h.count < (bs_ - 16) / h.size) {
+            bput(pos.blk, key, entry);
+            return;
+        }
+        bsplit(pos.path, pos.blk);
+    }
+    throw SFSError("extent tree split failed");
+}
+
+void SFSVolume::bput(uint32_t blk, uint32_t key, const Buf& entry) {
+    Block raw = mod(blk, BNDC_ID);
+    const uint32_t count = be16(*raw, 12), size = (*raw)[15];
+    if (size != entry.size() || 16 + uint64_t(count + 1) * size > bs_)
+        throw SFSError("extent tree node " + std::to_string(blk) + " cannot take an entry");
+    uint32_t pos = 0;
+    while (pos < count && be32(*raw, 16 + size_t(pos) * size) < key) ++pos;
+    const size_t a = 16 + size_t(pos) * size, end = 16 + size_t(count) * size;
+    std::memmove(raw->data() + a + size, raw->data() + a, end - a);
+    meta::put_bytes(*raw, a, entry.data(), size);
+    put16(*raw, 12, uint16_t(count + 1));
+}
+
+void SFSVolume::bsplit(std::vector<Step> path, uint32_t blk) {
+    if (path.size() > 32) throw SFSError("extent tree too deep");
+    if (path.empty()) {  // the root keeps its block
+        const uint32_t child = alloc_admin();
+        Block c = fresh(child, BNDC_ID);
+        {
+            Block old = get(blk, BNDC_ID);
+            std::copy(old->begin() + 12, old->end(), c->begin() + 12);
+        }
+        Block r = mod(blk, BNDC_ID);
+        meta::clear_range(*r, 12, bs_ - 12);
+        put16(*r, 12, 1);
+        (*r)[14] = 0;
+        (*r)[15] = 8;
+        put32(*r, 16, 0);
+        put32(*r, 20, child);
+        path = {{blk, 0}};
+        blk = child;
+    }
+    const uint32_t parent = path.back().blk;
+    const BHead ph = bhead(parent);
+    if (ph.count >= (bs_ - 16) / ph.size) {
+        path.pop_back();
+        bsplit(path, parent);
+        return;
+    }
+    const BHead h = bhead(blk);
+    const uint32_t keep = (bs_ - 16) / h.size / 2;
+    if (h.count <= keep) throw SFSError("splitting an extent node that is not full");
+    const uint32_t added = alloc_admin();
+    Block n = fresh(added, BNDC_ID);
+    Block raw = mod(blk, BNDC_ID);
+    const size_t from = 16 + size_t(keep) * h.size, len = size_t(h.count - keep) * h.size;
+    put16(*n, 12, uint16_t(h.count - keep));
+    (*n)[14] = h.leaf ? 1 : 0;
+    (*n)[15] = uint8_t(h.size);
+    meta::put_bytes(*n, 16, raw->data() + from, len);
+    meta::clear_range(*raw, from, len);
+    put16(*raw, 12, uint16_t(keep));
+    const uint32_t key = be32(*n, 16);
+    Buf link(8, 0);
+    put32(link, 0, key);
+    put32(link, 4, added);
+    bput(parent, key, link);
+}
+
+void SFSVolume::bremove(uint32_t blk, uint32_t index) {
+    Block raw = mod(blk, BNDC_ID);
+    const uint32_t count = be16(*raw, 12), size = (*raw)[15];
+    if (index >= count || 16 + uint64_t(count) * size > bs_)
+        throw SFSError("no entry to remove in extent node " + std::to_string(blk));
+    const size_t a = 16 + size_t(index) * size, end = 16 + size_t(count) * size;
+    std::memmove(raw->data() + a, raw->data() + a + size, end - a - size);
+    meta::clear_range(*raw, end - size, size);
+    put16(*raw, 12, uint16_t(count - 1));
+}
+
+void SFSVolume::extent_delete(uint32_t key) {
+    const BPos pos = bdescend(key);
+    if (pos.index < 0) throw SFSError("SFS extent for block " + std::to_string(key) + " not found");
+    bremove(pos.blk, uint32_t(pos.index));
+    brebalance(pos.path, pos.blk);
+}
+
+void SFSVolume::brebalance(std::vector<Step> path, uint32_t blk) {
+    BHead h = bhead(blk);
+    const uint32_t maximum = (bs_ - 16) / h.size;
+    if (path.empty()) {
+        for (int depth = 0; !h.leaf && h.count == 1; ++depth) {  // shrink the tree
+            if (depth > 32) throw SFSError("extent tree too deep");
+            const uint32_t child = be32(*h.raw, 20);
+            const Buf content = *get(child, BNDC_ID);
+            Block raw = mod(blk, BNDC_ID);
+            std::copy(content.begin() + 12, content.end(), raw->begin() + 12);
+            free_admin(child);
+            h = bhead(blk);
+        }
+        return;
+    }
+    if (h.count >= (maximum + 1) / 2) return;
+    const uint32_t parent = path.back().blk, i = path.back().index;
+    const BHead ph = bhead(parent);
+    if (ph.count < 2 || ph.size != 8) return;
+    const uint32_t j = i + 1 < ph.count ? i + 1 : i - 1;
+    const uint32_t li = std::min(i, j), ri = std::max(i, j);
+    const uint32_t left = be32(*ph.raw, 20 + size_t(li) * 8), right = be32(*ph.raw, 20 + size_t(ri) * 8);
+    const BHead lh = bhead(left), rh = bhead(right);
+    if (lh.size != h.size || rh.size != h.size || left == right)
+        throw SFSError("inconsistent extent tree siblings under " + std::to_string(parent));
+    Buf items(lh.raw->begin() + 16, lh.raw->begin() + 16 + size_t(lh.count) * h.size);
+    items.insert(items.end(), rh.raw->begin() + 16, rh.raw->begin() + 16 + size_t(rh.count) * h.size);
+    const uint32_t total = lh.count + rh.count;
+    Block lraw = mod(left, BNDC_ID);
+    meta::clear_range(*lraw, 16, bs_ - 16);
+    if (total > maximum) {
+        const uint32_t mine = total / 2;
+        const uint32_t nleft = blk == left ? mine : total - mine;
+        meta::put_bytes(*lraw, 16, items.data(), size_t(nleft) * h.size);
+        put16(*lraw, 12, uint16_t(nleft));
+        Block rraw = mod(right, BNDC_ID);
+        meta::clear_range(*rraw, 16, bs_ - 16);
+        meta::put_bytes(*rraw, 16, items.data() + size_t(nleft) * h.size,
+                        items.size() - size_t(nleft) * h.size);
+        put16(*rraw, 12, uint16_t(total - nleft));
+        put32(*mod(parent, BNDC_ID), 16 + size_t(ri) * 8, be32(items, size_t(nleft) * h.size));
+    } else {
+        meta::put_bytes(*lraw, 16, items.data(), items.size());
+        put16(*lraw, 12, uint16_t(total));
+        free_admin(right);
+        bremove(parent, ri);
+        path.pop_back();
+        brebalance(path, parent);
+    }
+}
+
+// ================================================================= file data
+std::vector<SFSVolume::Run> SFSVolume::chain(const SFSEntry& entry) {
+    std::vector<Run> out;
+    std::unordered_set<uint32_t> seen;
+    for (uint32_t key = entry.data; key;) {
+        if (!seen.insert(key).second) throw SFSError("cyclic SFS extent chain");
+        const Extent x = extent(key);
+        if (!x.blocks || uint64_t(key) + x.blocks > total_)
+            throw SFSError(entry.name + ": extent " + std::to_string(key) + "+" +
+                           std::to_string(x.blocks) + " out of range");
+        out.push_back({key, x.blocks});
+        key = x.next;
+    }
+    return out;
+}
+
+SFSEntry SFSVolume::file_entry(const std::string& path) {
+    SFSEntry e = resolve(path);
+    if (e.is_link()) throw SFSError("link: open the link target instead");
+    if (!e.is_file()) throw SFSError("not a file: " + e.name);
+    return e;
+}
+
+void SFSVolume::read_data(const SFSEntry& entry,
+                          const std::function<void(std::span<const uint8_t>)>& callback) {
+    uint64_t remaining = entry.size;
+    const uint32_t step = std::max<uint32_t>(1, (1u << 20) / bs_);
+    for (const Run& r : chain(entry)) {
+        uint32_t done = 0;
+        while (done < r.count && remaining) {
+            const uint64_t want = (remaining + bs_ - 1) / bs_;
+            const uint32_t n = uint32_t(std::min<uint64_t>({r.count - done, step, want}));
+            const Buf data = read_raw(r.start + done, n);
+            const size_t len = size_t(std::min<uint64_t>(data.size(), remaining));
+            callback(std::span<const uint8_t>(data.data(), len));
+            remaining -= len;
+            done += n;
+        }
+        if (!remaining) break;
+    }
+    if (remaining)
+        throw SFSError("truncated SFS file " + entry.name + " (" + std::to_string(remaining) +
+                       " bytes missing)");
+}
+
+void SFSVolume::read_file(const std::string& path,
+                          std::function<void(std::span<const uint8_t>)> callback) {
+    read_data(file_entry(path), callback);
+}
+
+std::string SFSVolume::read_softlink(const std::string& path) {
+    const SFSEntry e = resolve(path);
+    if (!e.is_link() || e.is_hardlink()) throw SFSError("not a soft link: " + path);
+    Block raw = get(e.data, SLNK_ID);
+    const auto end = std::find(raw->begin() + 24, raw->end(), uint8_t(0));
+    return std::string(raw->begin() + 24, end);
+}
+
+// ========================================================= directory updates
+uint16_t SFSVolume::hash(const std::string& name) const {
+    const std::string part = name.substr(0, name.find('/'));
+    uint16_t h = uint16_t(part.size());
+    for (unsigned char c : part) {
+        const uint8_t u = case_sensitive_ ? c : upper_char(c, true);
+        h = uint16_t(h * 13 + u);
+    }
+    return h;
+}
+
+void SFSVolume::hash_insert(const SFSEntry& dir, uint32_t node, const std::string& name) {
+    const uint16_t h = hash(name);
+    Node value = get_node(node);
+    value.hash = h;
+    if (dir.hashtable) {
+        const size_t off = 16 + 4 * (h % ((bs_ - 16) / 4));
+        value.next = be32(*get(dir.hashtable, HTAB_ID), off);
+        set_node(node, value);
+        put32(*mod(dir.hashtable, HTAB_ID), off, node);
+    } else {
+        set_node(node, value);
+    }
+}
+
+void SFSVolume::hash_remove(const SFSEntry& dir, const SFSEntry& entry) {
+    if (!dir.hashtable) return;
+    const size_t off = 16 + 4 * (hash(entry.name) % ((bs_ - 16) / 4));
+    uint32_t node = be32(*get(dir.hashtable, HTAB_ID), off), prev = 0;
+    std::unordered_set<uint32_t> seen;
+    while (node && node != entry.objectnode) {
+        if (!seen.insert(node).second) throw SFSError("cyclic hash chain");
+        prev = node;
+        node = get_node(node).next;
+    }
+    if (!node) return;
+    const uint32_t next = get_node(node).next;
+    if (prev) {
+        Node value = get_node(prev);
+        value.next = next;
+        set_node(prev, value);
+    } else {
+        put32(*mod(dir.hashtable, HTAB_ID), off, next);
+    }
+}
+
+void SFSVolume::set_firstdirblock(uint32_t node, uint32_t value) {
+    const SFSEntry e = entry_of(node);
+    put32(*mod(e.objc_block, OBJC_ID), e.objc_offset + 16, value);
+}
+
+void SFSVolume::touch(uint32_t node) {
+    const SFSEntry e = entry_of(node);
+    Block raw = mod(e.objc_block, OBJC_ID);
+    put32(*raw, e.objc_offset + v_.date_off, uint32_t(now()));
+    if (node != ROOTNODE) put32(*raw, e.objc_offset + 8, be32(*raw, e.objc_offset + 8) & ~0x10u);
+}
+
+uint32_t SFSVolume::container_end(uint32_t blk) {
+    uint32_t end = OBJC_FIRST;
+    for (const Record& r : records(blk)) end = r.entry.objc_offset + r.length;
+    return end;
+}
+
+uint32_t SFSVolume::add_record(uint32_t dirnode, const std::string& name, const std::string& comment,
+                               const Buf& record) {
+    const SFSEntry d = entry_of(dirnode);
+    const uint64_t need = name.size() + comment.size() + v_.hdr + 1 + 2;
+    const bool quick = (d.bits & OTYPE_QUICKDIR) != 0;
+    uint32_t blk = 0;
+    for (uint32_t cblk : containers(d.firstdirblock)) {
+        const uint32_t end = container_end(cblk);
+        if (end <= bs_ && need <= bs_ - end) {
+            blk = cblk;
+            break;
+        }
+        if (quick) break;
+    }
+    if (!blk) {
+        if (need > bs_ - OBJC_FIRST)
+            throw SFSError("name and comment do not fit a " + std::to_string(bs_) + " byte block");
+        blk = alloc_admin();
+        Block raw = fresh(blk, OBJC_ID);
+        put32(*raw, 12, dirnode);
+        put32(*raw, 16, d.firstdirblock);
+        if (d.firstdirblock) put32(*mod(d.firstdirblock, OBJC_ID), 20, blk);
+        set_firstdirblock(dirnode, blk);
+    }
+    const uint32_t end = container_end(blk);
+    Block raw = mod(blk, OBJC_ID);
+    meta::put_bytes(*raw, end, record.data(), record.size());
+    return blk;
+}
+
+void SFSVolume::remove_record(uint32_t dirnode, const SFSEntry& entry) {
+    if (dirnode == RECYCLEDNODE) {
+        if (deletedfiles_) --deletedfiles_;
+        const uint64_t blocks = (entry.size + bs_ - 1) / bs_;
+        deletedblocks_ = blocks < deletedblocks_ ? deletedblocks_ - uint32_t(blocks) : 0;
+    }
+    const SFSEntry e = entry_of(entry.objectnode);
+    const uint32_t blk = e.objc_block, off = e.objc_offset;
+    const auto all = records(blk);
+    if (all.size() == 1) {  // drop the empty container
+        Block raw = get(blk, OBJC_ID);
+        const uint32_t next = be32(*raw, 16), prev = be32(*raw, 20);
+        if (next) put32(*mod(next, OBJC_ID), 20, prev);
+        if (prev) put32(*mod(prev, OBJC_ID), 16, next);
+        else set_firstdirblock(dirnode, next);
+        free_admin(blk);
+        return;
+    }
+    uint32_t length = 0;
+    for (const Record& r : all)
+        if (r.entry.objc_offset == off) length = r.length;
+    const uint32_t end = all.back().entry.objc_offset + all.back().length;
+    if (!length || end > bs_ || off + length > end) throw SFSError("damaged object container");
+    Block raw = mod(blk, OBJC_ID);
+    std::memmove(raw->data() + off, raw->data() + off + length, end - off - length);
+    meta::clear_range(*raw, end - length, length);
+}
+
+void SFSVolume::check_name(const std::string& name) {
+    if (name.empty() || name.size() > MAX_NAME)
+        throw SFSError("invalid SFS name length (1..107)");
+    for (unsigned char c : name)
+        if (c == '/' || c == ':' || c < 32) throw SFSError("invalid characters in name");
+}
+
+std::pair<SFSEntry, std::string> SFSVolume::split_parent(const std::string& path) {
+    auto parts = meta::split_path(path);
+    if (parts.empty()) throw SFSError("empty path");
+    SFSEntry parent = resolve(meta::join_path(parts, parts.size() - 1));
+    if (!parent.is_dir() || parent.is_link()) throw SFSError("parent is not a directory");
+    return {std::move(parent), parts.back()};
+}
+
+uint32_t SFSVolume::create(const SFSEntry& parent, const std::string& name, uint8_t bits,
+                           uint32_t protect, const std::string& comment_in, uint32_t secs,
+                           uint32_t data, uint64_t size) {
+    if (parent.objectnode == RECYCLEDNODE) throw SFSError("cannot create objects inside .recycled");
+    check_name(name);
+    const std::string comment = comment_in.substr(0, MAX_COMMENT);
+    dir_names(parent);
+    touch(parent.objectnode);
+    const uint32_t node = alloc_node(RESERVED_NODE);
+    names_.erase(node);
+    if (bits & OTYPE_DIR) {
+        const uint32_t table = alloc_admin();
+        put32(*fresh(table, HTAB_ID), 12, node);
+        data = table;
+    }
+    const Buf record = build_record(name, node, protect ^ 0x0F, data, (bits & OTYPE_DIR) ? 0 : size,
+                                    secs, bits, comment);
+    const uint32_t blk = add_record(parent.objectnode, name, comment, record);
+    Node value = get_node(node);
+    value.data = blk;
+    set_node(node, value);
+    hash_insert(parent, node, name);
+    dir_names(parent)[key(name)] = node;
+    return node;
+}
+
+// ================================================================ public API
+void SFSVolume::write_file(const std::string& path, std::span<const uint8_t> data,
+                           const WriteParams& params) {
+    require_writable();
+    const uint64_t size = data.size();
+    if (size > v_.max_file) throw SFSError("file is too large for this SFS variant");
+    operation([&] {
+        auto [parent, name] = split_parent(path);
+        auto old = lookup(parent, name);
+        if (old) {
+            if (!old->is_file()) throw SFSError("exists and is not a file: " + path);
+            remove_object(parent, *old, false, 0);
+            parent = entry_of(parent.objectnode);
+        }
+        std::vector<Run> runs;
+        const uint64_t blocks = (size + bs_ - 1) / bs_;
+        if (blocks) {
+            for (Run r : alloc_data(blocks)) {
+                while (r.count) {
+                    const uint32_t part = uint32_t(std::min<uint64_t>(r.count, v_.max_extent));
+                    runs.push_back({r.start, part});
+                    r.start += part;
+                    r.count -= part;
+                }
+            }
+        }
+        const uint32_t node = create(parent, name, 0, params.protect, params.comment,
+                                     uint32_t(params.mtime ? meta::from_unix(params.mtime) : now()),
+                                     runs.empty() ? 0 : runs[0].start, size);
+        for (size_t i = 0; i < runs.size(); ++i)
+            extent_insert(runs[i].start, i + 1 < runs.size() ? runs[i + 1].start : 0,
+                          i ? runs[i - 1].start : 0x80000000u | node, runs[i].count);
+        size_t written = 0;
+        for (const Run& r : runs) {
+            const size_t want = std::min<uint64_t>(uint64_t(r.count) * bs_, size - written);
+            const size_t full = want - want % bs_;
+            if (full) write_raw(r.start, data.subspan(written, full));
+            if (want > full) {
+                Buf last(bs_, 0);
+                meta::put_bytes(last, 0, data.data() + written + full, want - full);
+                write_raw(r.start + uint32_t(full / bs_), last);
+            }
+            written += want;
+        }
+    });
+}
+
+void SFSVolume::mkdir(const std::string& path) {
+    operation([&] {
+        auto [parent, name] = split_parent(path);
+        if (lookup(parent, name)) throw SFSError("already exists: " + path);
+        create(parent, name, OTYPE_DIR, 0, "", uint32_t(now()));
+    });
+}
+
+void SFSVolume::makedirs(const std::string& path) {
+    const auto parts = meta::split_path(path);
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const SFSEntry parent = resolve(meta::join_path(parts, i));
+        const auto e = lookup(parent, parts[i]);
+        if (!e) mkdir(meta::join_path(parts, i + 1));
+        else if (!e->is_dir()) throw SFSError("'" + meta::join_path(parts, i + 1) + "' exists and is not a directory");
+    }
+}
+
+void SFSVolume::make_softlink(const std::string& path, const std::string& target) {
+    require_writable();
+    if (target.empty() || target.size() > bs_ - 25 || target.find('\0') != std::string::npos)
+        throw SFSError("invalid link target");
+    operation([&] {
+        auto [parent, name] = split_parent(path);
+        if (lookup(parent, name)) throw SFSError("already exists: " + path);
+        const uint32_t blk = alloc_admin();
+        const uint32_t node = create(parent, name, OTYPE_LINK, 0, "", uint32_t(now()), blk);
+        Block raw = fresh(blk, SLNK_ID);
+        put32(*raw, 12, node);
+        meta::put_bytes(*raw, 24, target.data(), target.size());
+    });
+}
+
+SFSEntry SFSVolume::parent_of(const SFSEntry& entry) {
+    const SFSEntry e = entry_of(entry.objectnode);
+    const uint32_t node = be32(*get(e.objc_block, OBJC_ID), 12);
+    return entry_of(node ? node : ROOTNODE);
+}
+
+void SFSVolume::delete_path(const std::string& path, bool recursive) {
+    operation([&] {
+        auto [parent, name] = split_parent(path);
+        const auto entry = lookup(parent, name);
+        if (!entry) throw SFSError("path not found: " + path);
+        remove_object(parent, *entry, recursive, 0);
+    });
+}
+
+void SFSVolume::remove_object(const SFSEntry& parent, SFSEntry entry, bool recursive, int depth) {
+    if ((entry.bits & OTYPE_UNDELETABLE) || entry.objectnode == RECYCLEDNODE ||
+        entry.objectnode == ROOTNODE)
+        throw SFSError("'" + entry.name + "' cannot be deleted");
+    if (entry.is_dir() && !entry.is_link()) {
+        if (depth > MAX_DEPTH) throw SFSError("directory tree too deep");
+        const auto kids = dir_entries(entry);
+        if (!kids.empty() && !recursive) throw SFSError("directory not empty: " + entry.name);
+        for (const SFSEntry& kid : kids)
+            remove_object(entry_of(entry.objectnode), entry_of(kid.objectnode), true, depth + 1);
+        entry = entry_of(entry.objectnode);
+    }
+    dir_names(parent);
+    hash_remove(parent, entry);
+    remove_record(parent.objectnode, entry);
+    touch(parent.objectnode);
+    dir_names(parent).erase(key(entry.name));
+    free_node(entry.objectnode);
+    names_.erase(entry.objectnode);
+    if (entry.is_link()) {
+        if (entry.data && !(entry.bits & OTYPE_HARDLINK)) free_admin(entry.data);
+    } else if (entry.is_dir()) {
+        if (entry.hashtable) free_admin(entry.hashtable);
+    } else {
+        for (const Run& r : chain(entry)) {
+            extent_delete(r.start);
+            frees_.push_back(r);
+        }
+    }
+}
+
+void SFSVolume::rename(const std::string& old_path, const std::string& new_path) {
+    operation([&] {
+        const SFSEntry entry = resolve(old_path);
+        if (entry.objectnode == ROOTNODE || entry.objectnode == RECYCLEDNODE)
+            throw SFSError("this directory cannot be renamed");
+        auto [new_parent, new_name] = split_parent(new_path);
+        check_name(new_name);
+        if (new_parent.objectnode == RECYCLEDNODE) throw SFSError("cannot move objects into .recycled");
+        const auto clash = lookup(new_parent, new_name);
+        if (clash && clash->objectnode != entry.objectnode)
+            throw SFSError("destination exists: " + new_path);
+        SFSEntry p = new_parent;
+        std::unordered_set<uint32_t> seen;
+        while (p.objectnode != ROOTNODE && seen.insert(p.objectnode).second) {
+            if (p.objectnode == entry.objectnode) throw SFSError("cannot move a directory into itself");
+            p = parent_of(p);
+        }
+        const SFSEntry old_parent = parent_of(entry);
+        const uint32_t node = entry.objectnode;
+        dir_names(old_parent).erase(key(entry.name));
+        hash_remove(old_parent, entry);
+        remove_record(old_parent.objectnode, entry);
+        touch(old_parent.objectnode);
+        new_parent = entry_of(new_parent.objectnode);
+        dir_names(new_parent);
+        const bool is_dir = entry.is_dir() && !entry.is_link();
+        const Buf record = build_record(
+            new_name, node, entry.protect ^ 0x0F, is_dir ? entry.hashtable : entry.data,
+            is_dir ? entry.firstdirblock : entry.size, entry.secs, entry.bits, entry.comment,
+            entry.uid, entry.gid);
+        const uint32_t blk = add_record(new_parent.objectnode, new_name, entry.comment, record);
+        Node value = get_node(node);
+        value.data = blk;
+        set_node(node, value);
+        hash_insert(new_parent, node, new_name);
+        dir_names(new_parent)[key(new_name)] = node;
+        touch(new_parent.objectnode);
+    });
+}
+
+uint32_t SFSVolume::repair(bool) { throw SFSError("repair is not supported for SFS volumes"); }
+
+}  // namespace amidisk

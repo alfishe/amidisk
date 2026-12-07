@@ -57,6 +57,9 @@ public:
         return nullptr; // Default no-op
     }
     
+    // Byte position of this device on the underlying disk (partitions).
+    virtual uint64_t start_byte() const { return 0; }
+
     virtual DeviceKind kind() const = 0;
     virtual bool is_read_only() const = 0;
 };

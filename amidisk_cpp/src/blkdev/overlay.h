@@ -23,6 +23,7 @@ public:
     void flush() override;
     void close() override;
 
+    uint64_t start_byte() const override { return base_->start_byte(); }
     DeviceKind kind() const override { return DeviceKind::Overlay; }
     bool is_read_only() const override { return false; }
 

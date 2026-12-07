@@ -36,3 +36,8 @@ enable_testing()
 
 add_subdirectory(src)
 add_subdirectory(tests)
+
+option(AMIDISK_FUZZ "Build the fuzzers" OFF)
+if(AMIDISK_FUZZ)
+  add_subdirectory(fuzz)
+endif()

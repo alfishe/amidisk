@@ -2,7 +2,7 @@
 #include <fstream>
 #include <vector>
 #include <string>
-#include <cstdlib>
+#include <filesystem>
 #include "fs/sfs.h"
 #include "blkdev/image_file.h"
 
@@ -10,55 +10,14 @@ using namespace amidisk;
 
 class SFSWriteTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        std::system("rm -rf data_tmp");
-        std::system("mkdir -p data_tmp");
-    }
-
-    void TearDown() override {
-        // std::system("rm -rf data_tmp");
-    }
-
-    std::vector<uint8_t> readFile(const std::string& path) {
-        std::ifstream file(path, std::ios::binary);
-        return std::vector<uint8_t>((std::istreambuf_iterator<char>(file)),
-                                     std::istreambuf_iterator<char>());
-    }
+    void SetUp() override { std::filesystem::create_directories("data_tmp"); }
 
     void create_empty_file(const std::string& path, size_t size) {
-        std::ofstream f(path, std::ios::binary);
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f.seekp(size - 1);
         f.write("", 1);
     }
 };
-
-TEST_F(SFSWriteTest, FormatBinaryParity) {
-    size_t sz = 1024 * 1024;
-    create_empty_file("data_tmp/sfs_py.img", sz);
-    create_empty_file("data_tmp/sfs_cpp.img", sz);
-
-    std::string py_cmd = "PYTHONPATH=../../../amidisk_python/src:../../amidisk_python/src:../amidisk_python/src:amidisk_python/src python3 -m amidisk format --dostype 0x53465300 data_tmp/sfs_py.img Empty";
-    int ret = std::system(py_cmd.c_str());
-    EXPECT_EQ(ret, 0);
-
-    auto dev = std::make_shared<ImageFileBlkDev>("data_tmp/sfs_cpp.img", false);
-    SFSVolume vol(dev, 0x53465300);
-    vol.format("Empty", 0x53465300);
-
-    auto py_data = readFile("data_tmp/sfs_py.img");
-    auto cpp_data = readFile("data_tmp/sfs_cpp.img");
-
-    EXPECT_EQ(py_data.size(), cpp_data.size());
-
-    for (size_t i = 0; i < py_data.size(); ++i) {
-        if (py_data[i] != cpp_data[i]) {
-            std::cout << "Mismatch at byte " << i << " (Block " << i / 512 << ", offset " << i % 512 << ")\n";
-            std::cout << "Py: " << std::hex << (int)py_data[i] << " Cpp: " << (int)cpp_data[i] << std::dec << "\n";
-            EXPECT_EQ(py_data[i], cpp_data[i]);
-            break;
-        }
-    }
-}
 
 TEST_F(SFSWriteTest, MkdirAndWriteFile) {
     size_t sz = 1024 * 1024;

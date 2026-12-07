@@ -40,7 +40,17 @@ protected:
     }
 };
 
+namespace {
+struct LhaTool : LhaHandler {
+    LhaTool() : LhaHandler("") {}
+    using LhaHandler::get_exe;
+};
+}  // namespace
+
 TEST_F(ArchivesTest, TestLha) {
+    if (LhaTool().get_exe().empty()) {
+        GTEST_SKIP() << "no LHA extraction tool on this host";
+    }
     std::string found_lha;
     for (const auto& p : search_paths) {
         if (fs::exists(p)) {

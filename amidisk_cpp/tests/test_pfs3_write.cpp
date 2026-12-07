@@ -38,17 +38,21 @@ protected:
         return b1 == b2;
     }
     
+#ifdef AMIDISK_PYTHON
     void run_python_format(const std::string& img_path, const std::string& label) {
-        std::string cmd = "PYTHONPATH=../../../amidisk_python/src:../../amidisk_python/src:../amidisk_python/src:amidisk_python/src python3 -m amidisk format --dostype 0x50465303 " + img_path + " " + label;
-        int res = system(cmd.c_str());
-        ASSERT_EQ(res, 0);
+#ifdef _WIN32
+        _putenv_s("PYTHONPATH", AMIDISK_PYTHON_SRC);
+#else
+        setenv("PYTHONPATH", AMIDISK_PYTHON_SRC, 1);
+#endif
+        std::string cmd = std::string("\"") + AMIDISK_PYTHON + "\" -m amidisk format --dostype 0x50465303 \"" +
+                          img_path + "\" " + label;
+#ifdef _WIN32
+        cmd = "\"" + cmd + "\"";  // cmd.exe strips the outer quotes
+#endif
+        ASSERT_EQ(std::system(cmd.c_str()), 0);
     }
-    
-    void run_python_cp(const std::string& img_path, const std::string& src, const std::string& dst) {
-        std::string cmd = "PYTHONPATH=../../../amidisk_python/src:../../amidisk_python/src:../amidisk_python/src:amidisk_python/src python3 -m amidisk cp " + img_path + " " + src + " " + dst;
-        int res = system(cmd.c_str());
-        ASSERT_EQ(res, 0);
-    }
+#endif
 };
 
 TEST_F(PFS3WriteTest, FormatBinaryParity) {
@@ -56,14 +60,17 @@ TEST_F(PFS3WriteTest, FormatBinaryParity) {
     create_empty_file(cpp_img_path, sz);
     create_empty_file(py_img_path, sz);
     
+#ifdef AMIDISK_PYTHON
     // Python format
     run_python_format(py_img_path, "PyPFS3");
+#endif
     
     // C++ format
-    auto bdev = std::make_shared<ImageFileBlkDev>(cpp_img_path, false);
-    PFS3Volume vol(bdev, 1, 2, 0x50465303);
-    vol.format("PyPFS3", 0x50465303);
-    bdev.reset();
+    {  // close before reopening: Windows opens image files exclusively
+        auto bdev = std::make_shared<ImageFileBlkDev>(cpp_img_path, false);
+        PFS3Volume vol(bdev, 1, 2, 0x50465303);
+        vol.format("PyPFS3", 0x50465303);
+    }
     
     // We expect differences in datestamp, but let's test if we can read it.
     auto check_bdev = std::make_shared<ImageFileBlkDev>(cpp_img_path, false);

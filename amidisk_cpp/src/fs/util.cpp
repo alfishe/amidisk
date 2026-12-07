@@ -15,6 +15,10 @@ static std::chrono::system_clock::time_point get_epoch() {
 
 std::chrono::system_clock::time_point amiga_to_datetime(uint32_t days, uint32_t mins, uint32_t ticks) {
     auto epoch = get_epoch();
+    // damaged blocks hold any value; keep the result representable
+    days = std::min<uint32_t>(days, 100000);
+    mins %= 24 * 60;
+    ticks %= 60 * TICKS_PER_SEC;
     auto dur = std::chrono::hours(days * 24) + std::chrono::minutes(mins) + std::chrono::milliseconds((ticks * 1000) / TICKS_PER_SEC);
     return epoch + dur;
 }

@@ -42,8 +42,10 @@ uint64_t parse_size(const std::string& text) {
         else if (suffix == 'g') { mult = 1024ULL * 1024 * 1024; t.pop_back(); }
     }
 
-    double val = std::stod(t);
-    return static_cast<uint64_t>(val * mult);
+    const double bytes = std::stod(t) * static_cast<double>(mult);
+    // negative, NaN and absurd values have no integer form
+    if (!(bytes >= 0 && bytes < 9.0e18)) throw std::invalid_argument("invalid size: " + text);
+    return static_cast<uint64_t>(bytes);
 }
 
 const std::map<std::string, uint32_t>& dos_types() {
@@ -58,6 +60,7 @@ const std::map<std::string, uint32_t>& dos_types() {
         {"ffs-intl-lnfs", 0x444F5307}, {"dos7", 0x444F5307},
         {"sfs", 0x53465300}, {"sfs0", 0x53465300},
         {"sfs2", 0x53465302},
+        {"ngfs", 0x4E474600}, {"ngf0", 0x4E474600},
         {"pfs0", 0x50465300},
         {"pfs1", 0x50465301},
         {"pfs2", 0x50465302},
@@ -88,6 +91,36 @@ uint32_t parse_dostype(const std::string& s) {
     } catch (...) {
         return 0;
     }
+}
+
+std::string amiga_to_utf8(const std::string& latin1) {
+    std::string out;
+    for (unsigned char c : latin1) {
+        if (c < 0x80) {
+            out += static_cast<char>(c);
+        } else {
+            out += static_cast<char>(0xC0 | (c >> 6));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        }
+    }
+    return out;
+}
+
+std::string utf8_to_amiga(const std::string& utf8) {
+    std::string out;
+    for (size_t i = 0; i < utf8.size(); ++i) {
+        const unsigned char c = utf8[i];
+        if (c < 0x80) {
+            out += static_cast<char>(c);
+            continue;
+        }
+        // only U+0080..U+00FF have a Latin-1 form: lead byte C2 or C3
+        if ((c != 0xC2 && c != 0xC3) || i + 1 >= utf8.size() ||
+            (static_cast<unsigned char>(utf8[i + 1]) & 0xC0) != 0x80)
+            return utf8;
+        out += static_cast<char>(((c & 0x03) << 6) | (utf8[++i] & 0x3F));
+    }
+    return out;
 }
 
 std::string truncate_name(const std::string& name, uint32_t max_len) {

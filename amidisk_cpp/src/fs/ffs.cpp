@@ -82,6 +82,7 @@ FFSEntry FFSEntry::parse(const BlockBuf& buf, uint64_t blk, bool is_longname) {
         e.name.assign(&buf.data_[base + 1], &buf.data_[base + 1 + name_len]);
         
         uint8_t comment_len = (name_len + 1 < 112) ? buf.data_[base + name_len + 1] : 0;
+        if (name_len + 2 + comment_len > 112) comment_len = static_cast<uint8_t>(name_len + 2 > 112 ? 0 : 110 - name_len);
         e.comment_block = 0;
         if (comment_len > 0) {
             e.comment.assign(&buf.data_[base + name_len + 2], &buf.data_[base + name_len + 2 + comment_len]);
@@ -171,9 +172,9 @@ void Bitmap::load() {
     }
     
     uint32_t ext = root.long_val(-24);
-    uint32_t guard = 0;
+    std::unordered_set<uint32_t> seen;
     while (ext && ptrs.size() < needed + 1024) {
-        if (++guard > MAX_CHAIN) throw FSError("cyclic bitmap extension chain");
+        if (!seen.insert(ext).second) throw FSError("cyclic bitmap extension chain");
         BlockBuf ebuf = vol_->read_buf(ext);
         for (int i = 0; i < (int)vol_->nl - 1; ++i) {
             uint32_t p = ebuf.long_val(i);
@@ -362,9 +363,17 @@ void Bitmap::set_used(uint32_t blk) {
     }
 }
 
+// Block size from the (untrusted) partition table.
+static uint32_t checked_block_bytes(uint32_t sector, uint32_t spb) {
+    const uint64_t bytes = uint64_t(sector) * spb;
+    if (bytes < 512 || bytes > 32768 || (bytes & (bytes - 1)))
+        throw FSError("unsupported block size: " + std::to_string(bytes));
+    return static_cast<uint32_t>(bytes);
+}
+
 // FFSVolume
 FFSVolume::FFSVolume(std::shared_ptr<BlockDevice> blkdev, uint32_t sec_per_blk, uint32_t reserved, std::optional<uint32_t> dos_type)
-    : dev(blkdev), spb(std::max<uint32_t>(sec_per_blk, 1)), bs(blkdev->sector_size() * spb),
+    : dev(blkdev), spb(std::max<uint32_t>(sec_per_blk, 1)), bs(checked_block_bytes(blkdev->sector_size(), spb)),
       nl(bs / 4), tsz(nl - 56), total(blkdev->size_bytes() / bs),
       reserved(reserved > 0 ? reserved : 2), root_blk((this->reserved + total - 1) / 2),
       read_only_(blkdev->is_read_only()), dos_type(dos_type) {}
@@ -415,6 +424,7 @@ void FFSVolume::open() {
     is_longname = (flavor == 6 || flavor == 7);
     max_name_len = is_longname ? 107 : MAX_NAME;
 
+    if (reserved >= total || total - reserved < 2) throw FSError("volume too small");
     BlockBuf root = read_buf(root_blk);
     if (!(root.long_val(0) == T_HEADER && root.slong_val(-1) == ST_ROOT && root.checksum_ok())) {
         throw FSError("no valid root block");
@@ -484,11 +494,11 @@ std::unordered_set<std::string> FFSVolume::dir_name_set(const BlockBuf& dir_buf)
     std::unordered_set<std::string> names;
     for (int i = 0; i < (int)tsz; ++i) {
         uint32_t blk = dir_buf.long_val(24 / 4 + i);
-        uint32_t guard = 0;
+        std::unordered_set<uint32_t> seen;
         while (blk) {
-            if (++guard > MAX_CHAIN) throw FSError("cyclic hash chain");
+            if (!seen.insert(blk).second) throw FSError("cyclic hash chain");
             std::vector<uint8_t> raw(bs);
-            dev->read(blk * bs, raw);
+            dev->read(static_cast<uint64_t>(blk) * bs, raw);
             
             std::string nm;
             if (is_longname) {
@@ -509,9 +519,9 @@ std::optional<FFSEntry> FFSVolume::find_in_dir(const BlockBuf& dir_buf, const st
     std::vector<uint8_t> name_vec(name.begin(), name.end());
     uint32_t h = hash_name(name_vec, tsz, intl);
     uint32_t blk = dir_buf.long_val(6 + h);
-    uint32_t guard = 0;
+    std::unordered_set<uint32_t> seen;
     while (blk) {
-        if (++guard > MAX_CHAIN) throw FSError("cyclic hash chain");
+        if (!seen.insert(blk).second) throw FSError("cyclic hash chain");
         std::vector<uint8_t> raw(bs);
         dev->read(static_cast<uint64_t>(blk) * bs, raw);
         
@@ -550,11 +560,11 @@ FFSEntry FFSVolume::resolve(const std::string& path) {
 std::vector<FFSEntry> FFSVolume::list_entries(uint64_t dir_blk, bool sort) {
     BlockBuf buf = read_buf(dir_blk);
     std::vector<FFSEntry> entries;
+    std::unordered_set<uint32_t> seen;
     for (int i = 0; i < (int)tsz; ++i) {
         uint32_t blk = buf.long_val(6 + i);
-        uint32_t guard = 0;
         while (blk) {
-            if (++guard > MAX_CHAIN) throw FSError("cyclic hash chain");
+            if (!seen.insert(blk).second) throw FSError("cyclic hash chain");
             BlockBuf ebuf = read_buf(blk);
             FFSEntry e = FFSEntry::parse(ebuf, blk, is_longname);
             entries.push_back(e);
@@ -602,7 +612,8 @@ std::vector<std::pair<uint64_t, uint32_t>> FFSVolume::data_runs(const FFSEntry& 
     uint32_t blk = entry.blk;
     uint32_t guard = 0;
     uint32_t data_bytes = bs;
-    uint32_t need = (entry.size + data_bytes - 1) / data_bytes;
+    uint32_t need = static_cast<uint32_t>((uint64_t(entry.size) + data_bytes - 1) / data_bytes);
+    if (need > total) throw FSError("file larger than the volume");
     uint32_t got_ptrs = 0;
     uint32_t run_s = 0, run_n = 0;
     bool first = true;
@@ -611,7 +622,7 @@ std::vector<std::pair<uint64_t, uint32_t>> FFSVolume::data_runs(const FFSEntry& 
         uint32_t batch = first ? 1 : std::min<uint32_t>(8192, std::max<uint32_t>(1, total - blk));
         first = false;
         std::vector<uint8_t> raw(batch * bs);
-        dev->read(blk * bs, raw);
+        dev->read(static_cast<uint64_t>(blk) * bs, raw);
         uint32_t off = 0;
         uint32_t cur = blk;
         
@@ -675,14 +686,15 @@ std::vector<uint32_t> FFSVolume::data_block_table(const FFSEntry& entry) {
     uint32_t blk = entry.blk;
     uint32_t guard = 0;
     uint32_t data_bytes = ffs ? bs : bs - 24;
-    uint32_t need = (entry.size + data_bytes - 1) / data_bytes;
+    uint32_t need = static_cast<uint32_t>((uint64_t(entry.size) + data_bytes - 1) / data_bytes);
+    if (need > total) throw FSError("file larger than the volume");
     bool first = true;
     
     while (blk && ptrs.size() < need) {
         uint32_t batch = first ? 1 : std::min<uint32_t>(8192, std::max<uint32_t>(1, total - blk));
         first = false;
         std::vector<uint8_t> raw(batch * bs);
-        dev->read(blk * bs, raw);
+        dev->read(static_cast<uint64_t>(blk) * bs, raw);
         uint32_t off = 0;
         uint32_t cur = blk;
         
@@ -765,21 +777,20 @@ std::vector<uint8_t> FFSVolume::read_file_bytes(const std::string& path) {
 }
 
 void FFSVolume::walk(const std::string& path, std::function<void(const std::string&, const FFSEntry&)> callback) {
-    std::vector<std::pair<std::string, std::string>> q;
-    q.push_back({"", path});
-    
+    std::vector<std::pair<std::string, uint64_t>> q;
+    const uint64_t start = resolve(path).blk;
+    q.push_back({"", start});
+    std::unordered_set<uint64_t> seen{start};
+
     while (!q.empty()) {
-        auto [prefix, cur_path] = q.back();
+        auto [prefix, dir_blk] = q.back();
         q.pop_back();
-        
-        FFSEntry cur = resolve(cur_path);
-        auto entries = list_entries(cur.blk);
-        for (const auto& e : entries) {
+
+        for (const auto& e : list_entries(dir_blk)) {
             callback(prefix, e);
             if (e.is_dir()) {
-                std::string new_prefix = prefix.empty() ? e.name_str() : prefix + "/" + e.name_str();
-                std::string new_path = cur_path.empty() ? e.name_str() : cur_path + "/" + e.name_str();
-                q.push_back({new_prefix, new_path});
+                if (!seen.insert(e.blk).second) throw FSError("directory loop at " + e.name_str());
+                q.push_back({prefix.empty() ? e.name_str() : prefix + "/" + e.name_str(), e.blk});
             }
         }
     }
@@ -812,16 +823,12 @@ CheckReport FFSVolume::check(bool deep) {
     }
 
     uint32_t ext = root.long_val(-24);
-    uint32_t guard = 0;
     while (ext) {
-        if (++guard > MAX_CHAIN) {
-            rep.errors.push_back("cyclic bitmap extension chain");
-            break;
-        }
-        mark(ext, "bitmap ext");
+        if (!mark(ext, "bitmap ext")) break;  // also ends a cycle
         ext = read_buf(ext).long_val(nl - 1);
     }
 
+    try {
     walk("", [&](const std::string& prefix, const FFSEntry& e) {
         std::string path = (prefix.empty() ? "" : prefix + "/") + e.name_str();
         auto buf = read_buf(e.blk);
@@ -847,10 +854,10 @@ CheckReport FFSVolume::check(bool deep) {
             rep.files++;
             uint32_t seen_data = 0;
             uint32_t blk = e.blk;
-            uint32_t guard_file = 0;
+            std::unordered_set<uint32_t> chain;
             bool ok = true;
             while (blk && ok) {
-                if (++guard_file > MAX_CHAIN) {
+                if (!chain.insert(blk).second) {
                     rep.errors.push_back(path + ": cyclic extension chain");
                     break;
                 }
@@ -881,7 +888,7 @@ CheckReport FFSVolume::check(bool deep) {
                 blk = hbuf.long_val(-2);
             }
             uint32_t data_bytes = ffs ? bs : bs - 24;
-            uint32_t expect = (e.size + data_bytes - 1) / data_bytes;
+            uint32_t expect = static_cast<uint32_t>((uint64_t(e.size) + data_bytes - 1) / data_bytes);
             if (ok && seen_data != expect) {
                 rep.errors.push_back(path + ": " + std::to_string(seen_data) + " data blocks, expected " + std::to_string(expect) + " for " + std::to_string(e.size) + " bytes");
             }
@@ -904,9 +911,9 @@ CheckReport FFSVolume::check(bool deep) {
         for (const auto& [dpath, dblk] : dirs) {
             auto dbuf = read_buf(dblk);
             uint32_t blk = dbuf.long_val(-2);
-            uint32_t guard_dc = 0;
+            std::unordered_set<uint32_t> chain;
             while (blk) {
-                if (++guard_dc > MAX_CHAIN) {
+                if (!chain.insert(blk).second) {
                     rep.errors.push_back(dpath + ": cyclic dircache chain");
                     break;
                 }
@@ -921,6 +928,10 @@ CheckReport FFSVolume::check(bool deep) {
                 blk = cbuf.long_val(4);
             }
         }
+    }
+
+    } catch (const std::exception& ex) {
+        rep.errors.push_back(std::string("tree walk stopped: ") + ex.what());
     }
 
     uint32_t bpp = bitmap->bits_per_page_;
@@ -993,94 +1004,52 @@ CheckReport FFSVolume::check(bool deep) {
 
 uint32_t FFSVolume::repair(bool apply) {
     if (apply && read_only_) throw FSError("device is read-only");
-    
-    std::unordered_set<uint64_t> used;
-    auto add_used = [&](uint64_t blk) { used.insert(blk); };
-    
-    add_used(root_blk);
-    if (bitmap) {
-        for (uint64_t blk : bitmap->page_blks_) add_used(blk);
-    }
-    
-    std::vector<uint64_t> dirs_to_process = {root_blk};
-    std::unordered_set<uint64_t> seen_dirs;
-    
-    while (!dirs_to_process.empty()) {
-        uint64_t dir = dirs_to_process.back();
-        dirs_to_process.pop_back();
-        if (!seen_dirs.insert(dir).second) continue;
-        
-        try {
-            BlockBuf dbuf = read_buf(dir);
-            int32_t sec_type = dbuf.slong_val(-1);
-            if (sec_type == ST_USERDIR && dircache) {
-                // Not supported for write right now, but just mark them used
-                uint32_t dc = dbuf.long_val(bs / 4 - 51);
-                int guard = 0;
-                while (dc != 0) {
-                    if (++guard > MAX_CHAIN) break;
-                    add_used(dc);
-                    BlockBuf dcbuf = read_buf(dc);
-                    dc = dcbuf.long_val(0); // next
-                }
+    if (!bitmap) throw FSError("volume is not open");
+
+    // Every block reachable from the tree. When some part of it cannot be
+    // read, blocks are only ever marked used: freeing could destroy data.
+    std::unordered_set<uint64_t> used{root_blk};
+    bool complete = true;
+    for (uint64_t blk : bitmap->page_blks_) used.insert(blk);
+    try {
+        for (uint32_t ext = read_buf(root_blk).long_val(-24); ext && used.insert(ext).second;)
+            ext = read_buf(ext).long_val(nl - 1);
+        auto add_dircache = [&](uint64_t dir) {
+            if (!dircache) return;
+            for (uint32_t dc = read_buf(dir).long_val(-2); dc && used.insert(dc).second;)
+                dc = read_buf(dc).long_val(4);
+        };
+        add_dircache(root_blk);
+        walk("", [&](const std::string&, const FFSEntry& found) {
+            FFSEntry e = found;
+            fill_comment(e);
+            if (e.comment_block) used.insert(e.comment_block);
+            try {
+                for (uint32_t blk : entry_blocks(e)) used.insert(blk);
+                if (e.sec_type == ST_USERDIR) add_dircache(e.blk);
+            } catch (const std::exception&) {
+                complete = false;
             }
-            
-            for (uint32_t i = 0; i < tsz; ++i) {
-                uint32_t blk = dbuf.long_val(6 + i);
-                int guard = 0;
-                while (blk != 0) {
-                    if (++guard > MAX_CHAIN) break;
-                    add_used(blk);
-                    BlockBuf child = read_buf(blk);
-                    int32_t type = child.slong_val(-1);
-                    uint32_t next = child.long_val(-4);
-                    
-                    if (type == ST_USERDIR || type == ST_LINKDIR) dirs_to_process.push_back(blk);
-                    else if (type == ST_FILE) {
-                        uint32_t e = blk;
-                        int eguard = 0;
-                        while (e != 0) {
-                            if (++eguard > MAX_CHAIN) break;
-                            BlockBuf ebuf = read_buf(e);
-                            if (e != blk) add_used(e);
-                            uint32_t first = (e == blk) ? ebuf.long_val(4) : ebuf.long_val(2);
-                            (void)first; // unused, data_runs takes care of it
-                            FFSEntry ffe; ffe.blk = blk; ffe.sec_type = ST_FILE; ffe.size = child.long_val(bs/4 - 47);
-                            auto runs = data_runs(ffe);
-                            for (const auto& r : runs) add_used(r.first);
-                            
-                            // And get T_LIST blocks
-                            e = (e == blk) ? ebuf.long_val(3) : ebuf.long_val(1);
-                        }
-                    }
-                    
-                    uint32_t cb = child.long_val(-24);
-                    if (cb != 0) add_used(cb);
-                    
-                    blk = next;
-                }
-            }
-        } catch (...) {
-            // Ignore errors
-        }
+        });
+    } catch (const std::exception&) {
+        complete = false;
     }
-    
+
     uint32_t fixes = 0;
     for (uint32_t i = reserved; i < total; ++i) {
-        bool in_tree = used.count(i) > 0;
-        bool in_bitmap = !bitmap->is_free(i);
-        if (in_tree && !in_bitmap) {
+        const bool in_tree = used.count(i) > 0;
+        const bool marked = !bitmap->is_free(i);
+        if (in_tree && !marked) {
             if (apply) bitmap->set_used(i);
             fixes++;
-        }
-        if (!in_tree && in_bitmap) {
+        } else if (!in_tree && marked && complete) {
             if (apply) bitmap->free(i);
             fixes++;
         }
     }
-    
+
     BlockBuf root = read_buf(root_blk);
-    if (root.slong_val(-50) == 0) {
+    if (complete && root.slong_val(-50) == 0) {
         if (apply) {
             root.put_slong(-50, -1);
             root.fix_checksum();
@@ -1088,7 +1057,7 @@ uint32_t FFSVolume::repair(bool apply) {
         }
         fixes++;
     }
-    
+    if (apply) bitmap->flush();
     return fixes;
 }
 
@@ -1129,7 +1098,7 @@ void FFSVolume::format(const std::string& name, uint32_t dos_type_val) {
     
     std::string clean_name = name;
     if (clean_name.length() > 30) clean_name = clean_name.substr(0, 30);
-    if (total - reserved < 8) throw FSError("volume too small");
+    if (total <= reserved || total - reserved < 8) throw FSError("volume too small");
 
     uint32_t bits_per_page = (bs - 4) * 8;
     uint32_t npages = (total - reserved + bits_per_page - 1) / bits_per_page;
@@ -1232,6 +1201,15 @@ void FFSVolume::write_file(const std::string& path, std::span<const uint8_t> dat
     // Check if file exists in parent dir (no full path resolve needed)
     BlockBuf pbuf = read_buf(parent.blk);
     auto existing = find_in_dir(pbuf, name);
+    if (data.size() > 0xFFFFFFFFULL) throw FSError("file too large");
+    {
+        const uint64_t per_block = ffs ? bs : bs - 24;
+        const uint64_t n = (data.size() + per_block - 1) / per_block;
+        const uint64_t need = 1 + n + (n > tsz ? (n - 1) / tsz : 0);
+        uint64_t available = bitmap->count_free();
+        if (existing && existing->is_file()) available += entry_blocks(*existing).size();
+        if (need > available) throw FSError("volume full");
+    }
     if (existing) {
         if (existing->is_file()) {
             delete_path(path);
@@ -1249,9 +1227,13 @@ void FFSVolume::write_file(const std::string& path, std::span<const uint8_t> dat
     
     uint32_t hdr_blk = bitmap->alloc();
     std::vector<uint32_t> data_blks = bitmap->alloc_runs(ndata);
-    if (data_blks.size() < ndata) throw FSError("volume full");
     std::vector<uint32_t> ext_blks = bitmap->alloc_runs(next_blocks);
-    if (ext_blks.size() < next_blocks) throw FSError("volume full");
+    if (data_blks.size() < ndata || ext_blks.size() < next_blocks) {
+        bitmap->free(hdr_blk);
+        for (uint32_t b : data_blks) bitmap->free(b);
+        for (uint32_t b : ext_blks) bitmap->free(b);
+        throw FSError("volume full");
+    }
     
     uint32_t first_data_blk = data_blks.empty() ? 0 : data_blks[0];
     
@@ -1371,6 +1353,7 @@ std::pair<FFSEntry, std::string> FFSVolume::resolve_parent(const std::string& pa
     }
 
     if (!parent.is_dir()) throw FSError("parent is not a directory");
+    if (name.empty()) throw FSError("empty name");
     if (name.length() > max_name_len) name = name.substr(0, max_name_len);
     return {parent, name};
 }
@@ -1394,7 +1377,7 @@ BlockBuf FFSVolume::new_header(uint32_t blk, int32_t sec_type, uint32_t parent_b
             nac[c_offset] = 0;
             uint32_t cblk = bitmap->alloc();
             BlockBuf cbuf(bs);
-            cbuf.put_long(0, 3); // T_COMMENT
+            cbuf.put_long(0, T_COMMENT);
             cbuf.put_long(1, cblk);
             cbuf.put_long(2, blk);
             cbuf.put_bstr(24, MAX_COMMENT, comm);
@@ -1441,7 +1424,7 @@ void FFSVolume::link_entry(uint32_t dir_blk, uint32_t new_blk, const std::string
     write_buf(new_blk, nbuf);
 
     dbuf.put_long(6 + h, new_blk);
-    now_stamp(dbuf, dir_blk == root_blk ? -10 : -12);
+    now_stamp(dbuf, dir_blk == root_blk ? -10 : -23);
 
     if (bulk_mode_) {
         // Defer write - store in dirty cache (checksum fixed at flush)
@@ -1513,9 +1496,9 @@ void FFSVolume::unlink_entry(const FFSEntry& entry) {
     uint32_t blk = dbuf.long_val(6 + h);
     uint32_t prev = 0;
     
-    int guard = 0;
+    std::unordered_set<uint32_t> seen;
     while (blk != 0 && blk != entry.blk) {
-        if (++guard > MAX_CHAIN) throw FSError("cyclic hash chain");
+        if (!seen.insert(blk).second) throw FSError("cyclic hash chain");
         prev = blk;
         FFSEntry cur = FFSEntry::parse(read_buf(blk), blk, is_longname);
         blk = cur.hash_chain;
@@ -1556,9 +1539,9 @@ std::vector<uint32_t> FFSVolume::entry_blocks(const FFSEntry& entry) {
     // 1. Data block pointers from each header/extension
     // 2. Extension blocks themselves
     uint32_t blk = entry.blk;
-    int guard = 0;
+    std::unordered_set<uint32_t> seen;
     while (blk != 0) {
-        if (++guard > MAX_CHAIN) throw FSError("cyclic extension chain");
+        if (!seen.insert(blk).second) throw FSError("cyclic extension chain");
         BlockBuf buf = read_buf(blk);
 
         // Get data block pointers from this block
@@ -1633,22 +1616,39 @@ void FFSVolume::makedirs(const std::string& path) {
     }
 }
 
+// The path caches hold block numbers; any removal or move makes them stale.
+void FFSVolume::forget_paths() {
+    dir_cache_.clear();
+    last_parent_path_.clear();
+    last_parent_entry_ = FFSEntry{};
+    last_makedirs_path_.clear();
+}
+
 void FFSVolume::delete_path(const std::string& path, bool recursive) {
     if (read_only_) throw FSError("device is read-only");
+    forget_paths();
+    std::unordered_set<uint64_t> seen;
+    delete_tree(path, recursive, seen);
+}
+
+void FFSVolume::delete_tree(const std::string& path, bool recursive, std::unordered_set<uint64_t>& seen) {
     FFSEntry entry = resolve(path);
     if (entry.sec_type == ST_ROOT) throw FSError("cannot delete the root directory");
-    
+
     if (entry.sec_type == ST_USERDIR) {
+        // a damaged volume may contain a directory inside itself
+        if (!seen.insert(entry.blk).second || seen.size() > 1000) throw FSError("directory loop: " + path);
         auto children = list_entries(entry.blk);
         if (!children.empty() && !recursive) throw FSError("directory not empty: " + path);
         for (const auto& child : children) {
-            delete_path(path + "/" + child.name_str(), true);
+            delete_tree(path + "/" + child.name_str(), true, seen);
         }
+        entry = resolve(path);  // the hash chain pointer may have changed
+        seen.erase(entry.blk);
     }
-    
-    unlink_entry(entry);
 
     auto blocks = entry_blocks(entry);
+    unlink_entry(entry);
     for (uint32_t b : blocks) {
         bitmap->free(b);
     }
@@ -1658,44 +1658,69 @@ void FFSVolume::delete_path(const std::string& path, bool recursive) {
 
 void FFSVolume::rename(const std::string& old_path, const std::string& new_path) {
     if (read_only_) throw FSError("device is read-only");
-    
+    forget_paths();
+
     FFSEntry entry = resolve(old_path);
     if (entry.sec_type == ST_ROOT) throw FSError("cannot rename the root directory");
-    
+
     auto [new_parent, new_name] = resolve_parent(new_path);
     BlockBuf dbuf = read_buf(new_parent.blk);
     auto clash = find_in_dir(dbuf, new_name);
     if (clash && clash->blk != entry.blk) throw FSError("destination exists: " + new_path);
-    
+
     if (entry.sec_type == ST_USERDIR) {
         uint32_t p = new_parent.blk;
+        std::unordered_set<uint32_t> seen;
         while (p != 0 && p != root_blk) {
             if (p == entry.blk) throw FSError("cannot move a directory into itself");
+            if (!seen.insert(p).second) throw FSError("cyclic parent chain");
             p = FFSEntry::parse(read_buf(p), p, is_longname).parent;
         }
     }
-    
-    unlink_entry(entry);
-    
-    BlockBuf buf = read_buf(entry.blk);
-    
+
+    // name and comment share one field on long name volumes
+    uint32_t comment_block = 0;
+    bool separate = false;
     if (is_longname) {
-        // ... (Skipping full longname parsing logic for simplicity unless tested)
-        // Since we are standard, let's update name via put_bstr if not longname
-        buf.put_bstr(bs - 80, std::min<uint32_t>(30, new_name.length()), new_name);
-    } else {
-        buf.put_bstr(bs - 80, std::min<uint32_t>(30, new_name.length()), new_name);
+        separate = !entry.comment.empty() && 2 + new_name.size() + entry.comment.size() > 112;
+        comment_block = entry.comment_block;
+        if (separate && !comment_block) comment_block = bitmap->alloc();
     }
-    
-    buf.put_long(-3, new_parent.blk); // Update parent
-    now_stamp(buf, buf.slong_val(-1) == ST_FILE ? bs / 4 - 4 : bs / 4 - 23);
+
+    unlink_entry(entry);
+    BlockBuf buf = read_buf(entry.blk);
+
+    if (is_longname) {
+        std::vector<uint8_t> nac(112, 0);
+        nac[0] = static_cast<uint8_t>(new_name.size());
+        std::copy(new_name.begin(), new_name.end(), nac.begin() + 1);
+        if (separate) {
+            BlockBuf cbuf(bs);
+            cbuf.put_long(0, T_COMMENT);
+            cbuf.put_long(1, comment_block);
+            cbuf.put_long(2, entry.blk);
+            cbuf.put_bstr(24, MAX_COMMENT, entry.comment_str());
+            cbuf.fix_checksum();
+            write_buf(comment_block, cbuf);
+        } else {
+            nac[1 + new_name.size()] = static_cast<uint8_t>(entry.comment.size());
+            std::copy(entry.comment.begin(), entry.comment.end(), nac.begin() + 2 + new_name.size());
+            if (comment_block) bitmap->free(comment_block);
+        }
+        std::copy(nac.begin(), nac.end(), buf.data_.begin() + bs - 184);
+        buf.put_long(-18, separate ? comment_block : 0);
+    } else {
+        buf.put_bstr(bs - 80, MAX_NAME, new_name);
+    }
+
+    buf.put_long(-3, new_parent.blk);
     buf.fix_checksum();
     write_buf(entry.blk, buf);
-    
+
     link_entry(new_parent.blk, entry.blk, new_name);
+    flush_dirty_dirs();
+    bitmap->flush();
 }
-
-
 
 
 VolumeInfo FFSVolume::get_info() const {

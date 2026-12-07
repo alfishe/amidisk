@@ -12,6 +12,9 @@ add_library(libamidisk STATIC
     fs/ffs.cpp
     fs/pfs3.cpp
     fs/sfs.cpp
+    fs/sfs_check.cpp
+    fs/ngfs.cpp
+    fs/ngfs_check.cpp
     archives/tar.cpp
     archives/base.cpp
     archives/lha.cpp

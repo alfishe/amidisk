@@ -30,6 +30,10 @@ def engine_for_dostype(dos_type):
         from .fs.sfs import SFSVolume
 
         return SFSVolume
+    if tag3 == 0x4E4746:                    # NGF\x
+        from .fs.ngfs import NGFSVolume
+
+        return NGFSVolume
     return FFSVolume                        # DOS\x and default
 
 
@@ -51,11 +55,15 @@ class VolumeRef:
         if self.partition is not None:
             env = self.partition.dos_env
             cls = engine or engine_for_dostype(env.dos_type)
+            kwargs = {}
+            if getattr(cls, "wants_dos_env", False):
+                kwargs["dos_env"] = env
             return cls(
                 self.partition.create_blkdev(),
                 sec_per_blk=max(env.sec_per_blk, 1),
                 reserved=env.reserved,
                 dos_type=env.dos_type,
+                **kwargs,
             )
         # bare volume: sniff the bootblock to pick an engine
         cls = engine
@@ -268,6 +276,10 @@ def identify_volume(dev, dos_type=None):
     if magic == b"SFS\x00" or magic == b"SFS\x02":
         version = struct.unpack_from(">H", b0, 12)[0]
         guesses.append("SFS root block, structure version %d" % version)
+    if magic == b"NGF\x00":
+        text = bytes(b0[8:512]).split(b"\x00")[0]
+        guesses.append("NGFS header block (%s)" % (
+            "Amiga Partition" if text.startswith(b"Amiga Partition:") else "unknown text"))
     if magic == b"CDSF" or magic == b"CD01":
         guesses.append("possible CD filesystem marker")
     if magic in (b"muFS", b"muAF", b"muPF"):

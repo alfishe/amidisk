@@ -28,6 +28,75 @@ static bool ffs_root_valid(const std::vector<uint8_t>& raw, uint32_t bs) {
     return s == 0;
 }
 
+static uint32_t long_sum(const uint8_t* p, size_t len) {
+    uint32_t s = 0;
+    for (size_t o = 0; o + 4 <= len; o += 4)
+        s += (uint32_t(p[o]) << 24) | (uint32_t(p[o + 1]) << 16) | (uint32_t(p[o + 2]) << 8) | p[o + 3];
+    return s;
+}
+
+// Candidate for an SFS\0 / SFS\2 root block at `sec`.
+static bool sfs_root(BlockDevice& dev, uint64_t sec, uint32_t dos_type, uint16_t version,
+                     uint32_t k, Candidate& c) {
+    std::vector<uint8_t> raw(512);
+    dev.read(sec * 512, raw);
+    if (read_be32(raw, 8) != 0 || read_be16(raw, 12) != version) return false;  // ownblock
+    const uint32_t totalblocks = read_be32(raw, 48), blocksize = read_be32(raw, 52);
+    if (blocksize < 512 || blocksize > 32768 || (blocksize & (blocksize - 1)) || !totalblocks)
+        return false;
+    const uint32_t spb = blocksize / 512;
+    if (sec + spb > dev.num_blocks()) return false;
+    std::vector<uint8_t> whole(blocksize);
+    dev.read(sec * 512, whole);
+    if (uint32_t(long_sum(whole.data(), whole.size()) + k) != 0) return false;
+    const uint64_t first = (uint64_t(read_be32(raw, 32)) << 32) | read_be32(raw, 36);
+    const uint64_t last = (uint64_t(read_be32(raw, 40)) << 32) | read_be32(raw, 44);
+    uint64_t secs = (last - first) / 512;
+    const uint64_t minimum = uint64_t(totalblocks) * spb;
+    if (secs < minimum || secs >= minimum + spb) secs = minimum;
+    c.source = "sfs";
+    c.start_sec = sec;
+    c.num_secs = secs;
+    c.dos_type = dos_type;
+    c.sec_per_blk = spb;
+    c.exact = true;
+    return true;
+}
+
+// Candidate for an NGFS header block (`p` = its first sector).
+static bool ngfs_header(const uint8_t* p, uint64_t sec, Candidate& c) {
+    if (long_sum(p, 512)) return false;
+    const std::string text(reinterpret_cast<const char*>(p) + 8,
+                           strnlen(reinterpret_cast<const char*>(p) + 8, 504));
+    if (text.rfind("Amiga Partition:", 0) != 0) return false;
+    auto field = [&](const std::string& name, uint64_t& out) {
+        const size_t at = text.find("\n" + name + " = ");
+        if (at == std::string::npos) return false;
+        size_t i = at + name.size() + 4;
+        out = 0;
+        size_t digits = 0;
+        for (; i < text.size() && text[i] >= '0' && text[i] <= '9' && digits < 10; ++i, ++digits)
+            out = out * 10 + uint64_t(text[i] - '0');
+        return digits > 0;
+    };
+    uint64_t low, high, surfaces, spt, spb;
+    if (!field("LowCyl", low) || !field("HighCyl", high) || !field("Surfaces", surfaces) ||
+        !field("SectorsPerTrack", spt) || !field("SectorsPerBlock", spb))
+        return false;
+    if (high < low || !surfaces || !spt || surfaces > 0xFFFF || spt > 0xFFFF) return false;
+    const uint64_t secs = (high - low + 1) * surfaces * spt;
+    if (!secs || secs > 0xFFFFFFFFULL) return false;
+    c.source = "ngfs";
+    c.start_sec = sec;
+    c.num_secs = secs;
+    c.dos_type = 0x4E474600;
+    c.sec_per_blk = std::max<uint64_t>(spb, 1);
+    c.heads = surfaces;
+    c.sectors = spt;
+    c.exact = true;
+    return true;
+}
+
 std::pair<std::vector<Candidate>, std::vector<std::string>> Rescue::scan(std::shared_ptr<BlockDevice> blkdev, uint64_t rdb_area_secs, std::function<void(uint64_t, uint64_t)> progress) {
     uint64_t total = blkdev->num_blocks();
     if (rdb_area_secs == 0) rdb_area_secs = std::min<uint64_t>(total, 4096);
@@ -57,6 +126,8 @@ std::pair<std::vector<Candidate>, std::vector<std::string>> Rescue::scan(std::sh
     std::vector<uint8_t> pat_part = {'P','A','R','T'};
     std::vector<uint8_t> pat_dos = {'D','O','S'};
     std::vector<uint8_t> pat_sfs = {'S','F','S','\0'};
+    std::vector<uint8_t> pat_sfs2 = {'S','F','S','\x02'};
+    std::vector<uint8_t> pat_ngfs = {'N','G','F','\0'};
     std::vector<uint8_t> pat_pfs3 = {'P','F','S','\x03'};
     std::vector<uint8_t> pat_afs = {'A','F','S','\x01'};
     std::vector<uint8_t> pat_root = {0,0,0,2,0,0,0,0,0,0,0,0};
@@ -80,24 +151,17 @@ std::pair<std::vector<Candidate>, std::vector<std::string>> Rescue::scan(std::sh
         });
         
         find_aligned(chunk, pat_sfs, [&](uint32_t off) {
-            if (off + 512 > chunk.size()) return;
-            uint16_t version = (chunk[off+12] << 8) | chunk[off+13];
-            uint32_t ownblock = (chunk[off+8] << 24) | (chunk[off+9] << 16) | (chunk[off+10] << 8) | chunk[off+11];
-            if (version == 3 && ownblock == 0) {
-                uint32_t totalblocks = (chunk[off+48] << 24) | (chunk[off+49] << 16) | (chunk[off+50] << 8) | chunk[off+51];
-                uint32_t blocksize = (chunk[off+52] << 24) | (chunk[off+53] << 16) | (chunk[off+54] << 8) | chunk[off+55];
-                if (blocksize >= 512 && blocksize <= 32768 && totalblocks > 0) {
-                    uint32_t spb = blocksize / 512;
-                    Candidate c;
-                    c.source = "sfs";
-                    c.start_sec = pos + off / 512;
-                    c.num_secs = totalblocks * spb;
-                    c.dos_type = 0x53465300;
-                    c.sec_per_blk = spb;
-                    c.exact = true;
-                    anchors.push_back(std::move(c));
-                }
-            }
+            Candidate c{};
+            if (sfs_root(*blkdev, pos + off / 512, 0x53465300, 3, 1, c)) anchors.push_back(std::move(c));
+        });
+        find_aligned(chunk, pat_sfs2, [&](uint32_t off) {
+            Candidate c{};
+            if (sfs_root(*blkdev, pos + off / 512, 0x53465302, 4, 2, c)) anchors.push_back(std::move(c));
+        });
+        find_aligned(chunk, pat_ngfs, [&](uint32_t off) {
+            Candidate c{};
+            if (off + 512 <= chunk.size() && ngfs_header(chunk.data() + off, pos + off / 512, c))
+                anchors.push_back(std::move(c));
         });
         
         auto on_pfs = [&](uint32_t off) {
@@ -231,6 +295,16 @@ std::pair<std::vector<Candidate>, std::vector<std::string>> Rescue::scan(std::sh
 }
 
 static std::pair<uint32_t, uint32_t> pick_geometry(const std::vector<Candidate>& candidates, uint64_t total_secs) {
+    // NGFS records the geometry it was formatted with and its handler refuses
+    // to mount under any other
+    for (const auto& g : candidates) {
+        if (!g.heads || !g.sectors) continue;
+        const uint64_t cyl = uint64_t(g.heads) * g.sectors;
+        bool aligned = true;
+        for (const auto& c : candidates)
+            if (c.start_sec % cyl != 0) { aligned = false; break; }
+        if (aligned) return {g.heads, g.sectors};
+    }
     std::vector<std::pair<uint32_t, uint32_t>> options;
     uint32_t heads_arr[] = {16, 8, 4, 2, 1, 32, 64, 128, 255};
     uint32_t sectors_arr[] = {63, 32, 127, 126, 16};
@@ -261,6 +335,11 @@ std::unique_ptr<RDisk> Rescue::rebuild(std::shared_ptr<BlockDevice> blkdev, cons
     }
     
     uint32_t heads, sectors;
+    if (reuse) {
+        // a PART block with an impossible geometry cannot be carried over
+        const DosEnvec& env = candidates[0].part_blk->envec;
+        reuse = env.surfaces && env.blk_per_trk && uint64_t(env.surfaces) * env.blk_per_trk <= 0xFFFFFF;
+    }
     if (reuse) {
         heads = candidates[0].part_blk->envec.surfaces;
         sectors = candidates[0].part_blk->envec.blk_per_trk;

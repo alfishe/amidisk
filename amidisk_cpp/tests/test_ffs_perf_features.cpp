@@ -11,6 +11,9 @@
 using namespace amidisk;
 
 // Simple in-memory block device for testing
+// Internal linkage: other test files define their own MemBlockDevice.
+namespace {
+
 class MemBlockDevice : public BlockDevice {
 public:
     MemBlockDevice(size_t size, uint32_t sector_sz = 512)
@@ -49,6 +52,8 @@ private:
     uint32_t sector_size_;
     uint64_t write_count_ = 0;
 };
+
+}  // namespace
 
 // =============================================================================
 // TEST: Allocation Cursor

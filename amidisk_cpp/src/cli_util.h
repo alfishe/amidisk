@@ -28,4 +28,9 @@ void print_progress(uint64_t current_bytes, uint64_t total_bytes, const std::str
 // print_transfer_stats — summary of a file transfer operation
 void print_transfer_stats(uint32_t file_count, uint32_t dir_count, uint64_t total_bytes, double elapsed);
 
+// Amiga names are Latin-1 bytes, host names UTF-8.
+std::string amiga_to_utf8(const std::string& latin1);
+// Text without a Latin-1 form (or not UTF-8 at all) is returned unchanged.
+std::string utf8_to_amiga(const std::string& utf8);
+
 } // namespace amidisk

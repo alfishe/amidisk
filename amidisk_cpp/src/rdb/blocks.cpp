@@ -36,6 +36,7 @@ std::string dos_type_to_str(uint32_t dt) {
         {0x444f5307, "DOS\\7 (FFS-LNFS)"},
         {0x53465300, "SFS\\0 (Smart File System v1)"},
         {0x53465302, "SFS\\2 (Smart File System v2)"},
+        {0x4E474600, "NGF\\0 (NGFileSystem)"},
         {0x50465300, "PFS\\0 (PFS/PFS2 Floppy/Basic)"},
         {0x50465301, "PFS\\1 (PFS Hard disk)"},
         {0x50465302, "PFS\\2 (PFS3 Legacy)"},
@@ -95,7 +96,7 @@ bool RDBBaseBlock::read() {
     if (std::memcmp(data_.data(), get_magic(), 4) != 0) return false;
     
     size_longs_ = get_long(1);
-    if (size_longs_ < 3 || size_longs_ * 4 > data_.size()) return false;
+    if (size_longs_ < 3 || size_longs_ > data_.size() / 4) return false;
     if (!checksum_ok(data_, size_longs_)) return false;
     
     valid_ = true;

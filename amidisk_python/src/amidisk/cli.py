@@ -317,7 +317,11 @@ def _extract_file(vol, amiga_path, entry, dest):
 
 
 def _safe_name(name):
-    return name.replace("/", "_").replace("\x00", "_")
+    name = name.replace("/", "_").replace("\x00", "_")
+    if os.sep != "/":
+        name = name.replace(os.sep, "_")
+    # an Amiga object may be called "..": never let it leave the destination
+    return "_" + name if name in ("", ".", "..") else name
 
 
 def cmd_extract(args):
@@ -351,7 +355,7 @@ def cmd_extract(args):
         for prefix, e in vol.walk(path):
             rel = prefix[len(base_prefix):].lstrip("/") if base_prefix else prefix
             host_dir = os.path.join(dest, *[_safe_name(p) for p in rel.split("/") if p])
-            if e.sec_type == 2:  # dir
+            if e.is_dir():
                 os.makedirs(os.path.join(host_dir, _safe_name(e.name_str())), exist_ok=True)
                 dir_count += 1
             elif e.is_file():
@@ -708,6 +712,7 @@ DOS_TYPES = {  # accepted --dostype spellings
     "ffs-intl-lnfs": 0x444F5307, "dos7": 0x444F5307,
     "sfs": 0x53465300, "sfs0": 0x53465300,
     "sfs2": 0x53465302,
+    "ngfs": 0x4E474600, "ngf0": 0x4E474600,
     "pfs0": 0x50465300,
     "pfs1": 0x50465301,
     "pfs2": 0x50465302,
@@ -1438,6 +1443,8 @@ def main(argv=None):
     p.add_argument("--bulk", action="store_true",
                    help="batch metadata commits for mass copies (faster; "
                         "a crash mid-run may need `repair --write`)")
+    p.add_argument("-r", "--recursive", action="store_true",
+                   help="copy a directory tree")
     p.set_defaults(func=cmd_put)
 
     p = sub.add_parser("cp", help="copy files (host <-> image or image <-> image)")

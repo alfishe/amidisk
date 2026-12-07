@@ -5,6 +5,7 @@
 #include "fs/volume.h"
 #include <nlohmann/json.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <utility>
@@ -64,7 +65,8 @@ private:
 // Engine selection helper — returns the right concrete engine for a dostype.
 std::unique_ptr<Volume> create_engine_for_dostype(
     std::shared_ptr<BlockDevice> bdev, uint32_t dos_type,
-    uint32_t sec_per_blk = 1, uint32_t reserved = 2);
+    uint32_t sec_per_blk = 1, uint32_t reserved = 2,
+    std::optional<DosEnvec> env = std::nullopt);
 
 class FFSVolume;
 

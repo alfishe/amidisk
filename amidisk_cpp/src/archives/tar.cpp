@@ -49,6 +49,10 @@ void TarExtractor::extract_to(Volume* vol, const std::string& dest_path) {
     std::ifstream file(tar_path_, std::ios::binary);
     if (!file.is_open()) throw std::runtime_error("Cannot open TAR file: " + tar_path_);
 
+    file.seekg(0, std::ios::end);
+    const uint64_t archive_size = static_cast<uint64_t>(file.tellg());
+    file.seekg(0, std::ios::beg);
+
     std::string base_dest = dest_path;
     if (!base_dest.empty() && base_dest.back() != '/') {
         base_dest += '/';
@@ -121,6 +125,9 @@ void TarExtractor::extract_to(Volume* vol, const std::string& dest_path) {
                 } catch (...) {}
             }
 
+            if (size > archive_size) {  // the header lies: do not allocate it
+                throw std::runtime_error("Unexpected end of TAR file reading " + name);
+            }
             std::vector<uint8_t> data(size);
             if (size > 0) {
                 file.read(reinterpret_cast<char*>(data.data()), size);

@@ -201,6 +201,8 @@ private:
     // O(depth²) resolve() calls. last_makedirs_path_ skips work when called
     // repeatedly with the same path (common in tar extraction). dir_cache_
     // maps path strings to block numbers for O(1) existence checks.
+    void forget_paths();
+    void delete_tree(const std::string& path, bool recursive, std::unordered_set<uint64_t>& seen);
     std::string last_makedirs_path_;
     std::unordered_map<std::string, uint32_t> dir_cache_;
 

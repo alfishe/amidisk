@@ -263,6 +263,7 @@ def dos_type_to_str(dt):
         0x444f5307: "DOS\\7 (FFS-LNFS)",
         0x53465300: "SFS\\0 (Smart File System v1)",
         0x53465302: "SFS\\2 (Smart File System v2)",
+        0x4E474600: "NGF\\0 (NGFileSystem)",
         0x50465300: "PFS\\0 (PFS/PFS2 Floppy/Basic)",
         0x50465301: "PFS\\1 (PFS Hard disk)",
         0x50465302: "PFS\\2 (PFS3 Legacy)",

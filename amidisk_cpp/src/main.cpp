@@ -37,7 +37,7 @@ inline ParsedArg parse_image_arg(const std::string& image_arg, const std::string
             // Split vol_and_path into volume and path at first /
             auto slash = vol_and_path.find('/');
             if (slash != std::string::npos) {
-                return {img_path, vol_and_path.substr(0, slash), vol_and_path.substr(slash + 1)};
+                return {img_path, vol_and_path.substr(0, slash), amidisk::utf8_to_amiga(vol_and_path.substr(slash + 1))};
             }
             return {img_path, vol_and_path, ""};
         }
@@ -48,7 +48,7 @@ inline ParsedArg parse_image_arg(const std::string& image_arg, const std::string
             std::string vol_and_path2 = image_arg.substr(idx2 + 1);
             auto slash = vol_and_path2.find('/');
             if (slash != std::string::npos) {
-                return {image_arg.substr(0, idx2), vol_and_path2.substr(0, slash), vol_and_path2.substr(slash + 1)};
+                return {image_arg.substr(0, idx2), vol_and_path2.substr(0, slash), amidisk::utf8_to_amiga(vol_and_path2.substr(slash + 1))};
             }
             return {image_arg.substr(0, idx2), vol_and_path2, ""};
         }
@@ -218,19 +218,10 @@ void cmd_create(const std::string& image_path, const std::string& size_str, cons
             auto vol_ref = img->get_volume("");  // auto-detect sole volume
             if (vol_ref) {
                 auto bdev = vol_ref->create_blkdev();
-                uint32_t dos_type = 0x444F5307;
-                if (!dostype_str.empty()) {
-                    if (dostype_str == "ofs") dos_type = 0x444F5300;
-                    else if (dostype_str == "ffs") dos_type = 0x444F5301;
-                    else if (dostype_str == "ofs-intl") dos_type = 0x444F5302;
-                    else if (dostype_str == "ffs-intl") dos_type = 0x444F5303;
-                    else if (dostype_str == "ofs-intl-dc") dos_type = 0x444F5304;
-                    else if (dostype_str == "ffs-intl-dc") dos_type = 0x444F5305;
-                    else if (dostype_str == "ofs-intl-lnfs") dos_type = 0x444F5306;
-                    else if (dostype_str == "ffs-intl-lnfs" || dostype_str == "dos7") dos_type = 0x444F5307;
-                }
-                FFSVolume vol(bdev);
-                vol.format(format_label, dos_type);
+                uint32_t dos_type = dostype_str.empty() ? 0x444F5307 : parse_dostype(dostype_str);
+                if (!dos_type) throw std::runtime_error("unknown DOS type: " + dostype_str);
+                auto engine = create_engine_for_dostype(bdev, dos_type);
+                engine->format(utf8_to_amiga(format_label), dos_type);
                 std::cout << "Formatted as " << format_label << std::endl;
             }
         }
@@ -250,7 +241,7 @@ void cmd_format(const std::string& image_path, const std::string& volume_name, c
         
         uint32_t dos_type = 0;
         if (!dostype_str.empty()) {
-            dos_type = std::stoul(dostype_str, nullptr, 16);
+            dos_type = parse_dostype(dostype_str);
         } else if (vol_ref->partition()) {
             dos_type = vol_ref->partition()->dos_env().dos_type;
         }
@@ -262,21 +253,13 @@ void cmd_format(const std::string& image_path, const std::string& volume_name, c
         
         auto bdev = vol_ref->create_blkdev();
         uint32_t spb = 1, reserved = 2;
+        std::optional<DosEnvec> env;
         if (vol_ref->partition()) {
-            spb = std::max<uint32_t>(vol_ref->partition()->dos_env().sec_per_blk, 1);
-            reserved = vol_ref->partition()->dos_env().reserved;
+            env = vol_ref->partition()->dos_env();
+            spb = std::max<uint32_t>(env->sec_per_blk, 1);
+            reserved = env->reserved;
         }
-        
-        if ((dos_type & 0xFFFFFF00) == 0x50465300 || (dos_type & 0xFFFFFF00) == 0x50445300) {
-            PFS3Volume vol(bdev, spb, reserved, dos_type);
-            vol.format(label, dos_type);
-        } else if ((dos_type & 0xFFFFFF00) == 0x53465300) {
-            SFSVolume vol(bdev, dos_type);
-            vol.format(label, dos_type);
-        } else {
-            FFSVolume vol(bdev, spb, reserved, dos_type);
-            vol.format(label, dos_type);
-        }
+        create_engine_for_dostype(bdev, dos_type, spb, reserved, env)->format(utf8_to_amiga(label), dos_type);
         std::cout << "Formatted volume '" << label << "' with DOS type 0x" << std::hex << std::uppercase << dos_type << std::dec << std::endl;
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << std::endl;
@@ -304,7 +287,7 @@ void cmd_put_impl(Volume* vol, const std::string& src_path, const std::string& d
     uint32_t max_name_len = 107;
 
     if (std::filesystem::is_regular_file(src_path)) {
-        std::string basename = truncate_name(std::filesystem::path(src_path).filename().string(), max_name_len);
+        std::string basename = truncate_name(utf8_to_amiga(std::filesystem::path(src_path).filename().string()), max_name_len);
         std::string amiga_path = dest_path;
 
         if (amiga_path.empty() || amiga_path.back() == '/') {
@@ -345,7 +328,7 @@ void cmd_put_impl(Volume* vol, const std::string& src_path, const std::string& d
         while (!base.empty() && base.back() == '/') base.pop_back();
 
         // Include the source directory name in the destination (like cp -r behavior)
-        std::string src_basename = truncate_name(std::filesystem::path(src_path).filename().string(), max_name_len);
+        std::string src_basename = truncate_name(utf8_to_amiga(std::filesystem::path(src_path).filename().string()), max_name_len);
         if (base.empty()) {
             base = src_basename;
         } else {
@@ -369,7 +352,7 @@ void cmd_put_impl(Volume* vol, const std::string& src_path, const std::string& d
             std::string rel_str;
             for (const auto& part : rel) {
                 if (!rel_str.empty()) rel_str += "/";
-                rel_str += truncate_name(part.string(), max_name_len);
+                rel_str += truncate_name(utf8_to_amiga(part.string()), max_name_len);
             }
 
             std::string amiga_path = base.empty() ? rel_str : (base + "/" + rel_str);
@@ -485,7 +468,7 @@ void cmd_ls(const std::string& image_path, const std::string& volume_name, const
             for (const auto& e : entries) {
                 std::ostringstream line;
                 if (long_format) {
-                    std::string name = e.name_str();
+                    std::string name = amiga_to_utf8(e.name_str());
                     if (e.is_dir()) name += "/";
 
                     char buf[256];
@@ -496,13 +479,13 @@ void cmd_ls(const std::string& image_path, const std::string& volume_name, const
                              name.c_str());
                     line << buf;
                     if (!e.comment_str().empty()) {
-                        line << "  (" << e.comment_str() << ")";
+                        line << "  (" << amiga_to_utf8(e.comment_str()) << ")";
                     }
                 } else {
                     std::string type = e.is_dir() ? "DIR " : (e.is_file() ? "FILE" : "LINK");
-                    line << type << "  " << e.name_str();
+                    line << type << "  " << amiga_to_utf8(e.name_str());
                     if (!e.comment_str().empty()) {
-                        line << "  (" << e.comment_str() << ")";
+                        line << "  (" << amiga_to_utf8(e.comment_str()) << ")";
                     }
                 }
                 out::print(line.str());
@@ -530,17 +513,23 @@ void cmd_cat(const std::string& image_path, const std::string& volume_name, cons
     }
 }
 
+// Host file name for an Amiga name: UTF-8, no separators, never "." or "..".
 static std::string safe_filename(const std::string& name) {
     std::string result;
     for (char c : name) {
         if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
-            c == '"' || c == '<' || c == '>' || c == '|') {
+            c == '"' || c == '<' || c == '>' || c == '|' || c == '\0') {
             result += '_';
         } else {
             result += c;
         }
     }
-    return result;
+    if (result.empty() || result == "." || result == "..") result = "_" + result;
+    return amiga_to_utf8(result);
+}
+
+static std::filesystem::path host_name(const std::string& utf8) {
+    return std::filesystem::path(std::u8string(utf8.begin(), utf8.end()));
 }
 
 static void set_file_mtime(const std::string& path, int64_t unix_time) {
@@ -628,7 +617,7 @@ int cmd_extract(const std::string& image_path, const std::string& volume_name,
         if (!is_dir) {
             std::string out_file = dest;
             if (std::filesystem::is_directory(dest)) {
-                out_file = (std::filesystem::path(dest) / safe_filename(target_entry.name_str())).string();
+                out_file = (std::filesystem::path(dest) / host_name(safe_filename(target_entry.name_str()))).string();
             }
 
             auto start = std::chrono::steady_clock::now();
@@ -668,8 +657,8 @@ int cmd_extract(const std::string& image_path, const std::string& volume_name,
             auto entries = vol->list_dir(amiga_path);
             for (const auto& e : entries) {
                 std::string name = safe_filename(e.name_str());
-                std::string amiga_full = amiga_path.empty() ? name : (amiga_path + "/" + e.name_str());
-                std::string host_full = (std::filesystem::path(host_path) / name).string();
+                std::string amiga_full = amiga_path.empty() ? e.name_str() : (amiga_path + "/" + e.name_str());
+                std::string host_full = (std::filesystem::path(host_path) / host_name(name)).string();
 
                 if (e.is_dir()) {
                     std::filesystem::create_directories(host_full);
@@ -743,7 +732,7 @@ int cmd_put(const std::string& image_path, const std::string& volume_name,
         uint32_t max_name_len = 107;
 
         if (std::filesystem::is_regular_file(src_path)) {
-            std::string basename = truncate_name(std::filesystem::path(src_path).filename().string(), max_name_len);
+            std::string basename = truncate_name(utf8_to_amiga(std::filesystem::path(src_path).filename().string()), max_name_len);
             std::string amiga_path = dest_path;
 
             if (amiga_path.empty() || amiga_path.back() == '/') {
@@ -806,7 +795,7 @@ int cmd_put(const std::string& image_path, const std::string& volume_name,
                 std::string rel_str;
                 for (const auto& part : rel) {
                     if (!rel_str.empty()) rel_str += "/";
-                    rel_str += truncate_name(part.string(), max_name_len);
+                    rel_str += truncate_name(utf8_to_amiga(part.string()), max_name_len);
                 }
 
                 std::string amiga_path = base.empty() ? rel_str : (base + "/" + rel_str);
@@ -900,7 +889,8 @@ void cmd_part_add(const std::string& image_path, const std::string& drv_name, ui
             std::cerr << "Error: image has no RDB (run rdb-init first)" << std::endl;
             return;
         }
-        uint32_t dos_type = dostype_str.empty() ? 0x444F5303 : std::stoul(dostype_str, nullptr, 16);
+        uint32_t dos_type = dostype_str.empty() ? 0x444F5303 : parse_dostype(dostype_str);
+        if (!dos_type) throw std::runtime_error("unknown DOS type: " + dostype_str);
         uint64_t size_bytes = static_cast<uint64_t>(size_mb) * 1024 * 1024;
         
         auto part = img->rdisk()->add_partition(drv_name, size_bytes, dos_type, sec_per_blk, bootable, boot_pri);
@@ -931,7 +921,8 @@ void cmd_fs_add(const std::string& image_path, const std::string& fs_path, const
             std::cerr << "Error: image has no RDB" << std::endl;
             return;
         }
-        uint32_t dos_type = std::stoul(dostype_str, nullptr, 16);
+        uint32_t dos_type = parse_dostype(dostype_str);
+        if (!dos_type) throw std::runtime_error("unknown DOS type: " + dostype_str);
         img->rdisk()->add_filesystem(fs_path, dos_type, version, revision);
         std::cout << "Embedded filesystem 0x" << std::hex << std::uppercase << dos_type << std::dec << " (v" << version << "." << revision << ")" << std::endl;
     } catch (const std::exception& e) {
@@ -946,7 +937,8 @@ void cmd_fs_extract(const std::string& image_path, const std::string& dostype_st
             std::cerr << "Error: image has no RDB" << std::endl;
             return;
         }
-        uint32_t dos_type = std::stoul(dostype_str, nullptr, 16);
+        uint32_t dos_type = parse_dostype(dostype_str);
+        if (!dos_type) throw std::runtime_error("unknown DOS type: " + dostype_str);
         img->rdisk()->extract_filesystem(dos_type, out_path);
         std::cout << "Extracted filesystem to " << out_path << std::endl;
     } catch (const std::exception& e) {
@@ -1139,7 +1131,7 @@ int main(int argc, char** argv) {
     bool create_adf = false;
     create_cmd->add_option("--size", create_size, "Image size (e.g. 100M, 1G)");
     create_cmd->add_option("--format", create_format_label, "Format after creating with this label");
-    create_cmd->add_option("--dostype", create_dostype, "DOS type (ofs|ffs|ofs-intl|ffs-intl|ffs-intl-lnfs|dos7)");
+    create_cmd->add_option("--dostype", create_dostype, "DOS type (ofs|ffs|ffs-intl|ffs-intl-lnfs|sfs|sfs2|ngfs|pfs3|... or hex)");
     create_cmd->add_flag("--adf", create_adf, "Create 880K ADF floppy image");
     create_cmd->callback([&]() {
         if (create_adf) create_size = "880K";
@@ -1153,7 +1145,7 @@ int main(int argc, char** argv) {
     std::string label;
     format_cmd->add_option("label", label, "Volume label")->required();
     std::string dostype_str;
-    format_cmd->add_option("-t,--dostype", dostype_str, "DOS type in hex (e.g. 444F5303)");
+    format_cmd->add_option("-t,--dostype", dostype_str, "DOS type name (ffs, sfs2, ngfs, ...) or hex (e.g. 444F5303)");
     format_cmd->callback([&]() {
         auto parsed = parse_image_arg(image_path, volume_name);
         cmd_format(parsed.image, parsed.vol, label, dostype_str);
@@ -1330,7 +1322,7 @@ int main(int argc, char** argv) {
     part_add->add_option("name", drv_name, "Drive name (e.g. DH0)")->required();
     uint32_t part_size = 0;
     part_add->add_option("-s,--size", part_size, "Size in MB (0 = rest of disk)");
-    part_add->add_option("-t,--dostype", dostype_str, "DOS type in hex (e.g. 444F5303)");
+    part_add->add_option("-t,--dostype", dostype_str, "DOS type name (ffs, sfs2, ngfs, ...) or hex (e.g. 444F5303)");
     uint32_t spb = 1;
     part_add->add_option("--bs", spb, "Block size in multiples of 512 (default: 1)");
     bool bootable = false;

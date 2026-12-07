@@ -21,6 +21,8 @@ struct Candidate {
     uint32_t sec_per_blk = 1;
     std::unique_ptr<PartitionBlock> part_blk;
     bool exact = true;
+    uint32_t heads = 0;    // geometry recorded on disk (NGFS), 0 = unknown
+    uint32_t sectors = 0;
 
     std::string describe() const;
 };

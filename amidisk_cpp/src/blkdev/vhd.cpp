@@ -83,8 +83,16 @@ void VHDBlkDev::parse_dynamic(std::span<const uint8_t> footer) {
     uint32_t max_entries = read_be32(dyn, 28);
     dyn_block_size_ = read_be32(dyn, 32);
 
+    // the values come from the file: bound them before they size anything
+    if (dyn_block_size_ < 512 || (dyn_block_size_ & (dyn_block_size_ - 1)))
+        throw BlockDeviceError("Bad VHD block size");
+    file_.seekg(0, std::ios::end);
+    const uint64_t file_size = static_cast<uint64_t>(file_.tellg());
+    if (table_offset > file_size || max_entries > (file_size - table_offset) / 4)
+        throw BlockDeviceError("VHD block table larger than the file");
+
     file_.seekg(table_offset, std::ios::beg);
-    std::vector<uint8_t> raw_bat(max_entries * 4);
+    std::vector<uint8_t> raw_bat(size_t(max_entries) * 4);
     if (!file_.read(reinterpret_cast<char*>(raw_bat.data()), max_entries * 4)) {
         throw BlockDeviceError("Failed to read VHD BAT");
     }
@@ -117,7 +125,7 @@ uint64_t VHDBlkDev::size_bytes() const {
 }
 
 void VHDBlkDev::read(uint64_t offset, std::span<uint8_t> buffer) const {
-    if (offset + buffer.size() > current_size_) {
+    if (offset > current_size_ || buffer.size() > current_size_ - offset) {
         throw BlockDeviceError("Read past end of VHD");
     }
     
@@ -129,6 +137,7 @@ void VHDBlkDev::read(uint64_t offset, std::span<uint8_t> buffer) const {
     uint64_t count = buffer.size() / 512;
 
     if (disk_type_ == VHD_TYPE_FIXED) {
+        file_.clear();  // an earlier short read must not stick
         file_.seekg(lba * 512, std::ios::beg);
         if (!file_.read(reinterpret_cast<char*>(buffer.data()), buffer.size())) {
             throw BlockDeviceError("Short read on fixed VHD");
@@ -156,6 +165,7 @@ void VHDBlkDev::read(uint64_t offset, std::span<uint8_t> buffer) const {
             std::memset(out_ptr, 0, run * 512);
         } else {
             uint64_t disk_off = (static_cast<uint64_t>(bat_[bat_idx]) + bitmap_secs_ + in_blk) * 512;
+            file_.clear();
             file_.seekg(disk_off, std::ios::beg);
             if (!file_.read(reinterpret_cast<char*>(out_ptr), run * 512)) {
                 throw BlockDeviceError("Short read in dynamic VHD block");
@@ -175,7 +185,7 @@ void VHDBlkDev::write(uint64_t offset, std::span<const uint8_t> buffer) {
     if (offset % 512 != 0 || buffer.size() % 512 != 0) {
         throw BlockDeviceError("VHD writes must be sector aligned");
     }
-    if (offset + buffer.size() > current_size_) {
+    if (offset > current_size_ || buffer.size() > current_size_ - offset) {
         throw BlockDeviceError("Write past end of VHD");
     }
 

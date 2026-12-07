@@ -8,6 +8,7 @@ are still on disk. This module finds them again:
   evidence, best first:
   1. orphaned PART blocks in the old RDB area -- exact geometry
   2. SFS root blocks   -- live at partition start, carry exact size
+     NGFS header blocks -- live at partition start, carry exact geometry
   3. PFS3 root blocks  -- live at partition start + 2, carry exact size
   4. FFS boot + root block pairs -- root sits at the middle of the
      partition, so its distance from the boot block gives the size
@@ -29,8 +30,8 @@ class Candidate:
     """One recovered partition candidate (all units: 512-byte sectors)."""
 
     def __init__(self, source, start, num_secs, dos_type, label=None,
-                 sec_per_blk=1, part_blk=None, exact=True):
-        self.source = source          # 'part' | 'sfs' | 'pfs3' | 'ffs'
+                 sec_per_blk=1, part_blk=None, exact=True, geometry=None):
+        self.source = source          # 'part' | 'sfs' | 'ngfs' | 'pfs3' | 'ffs'
         self.start = start
         self.num_secs = num_secs      # may be approximate for ffs
         self.dos_type = dos_type
@@ -38,6 +39,7 @@ class Candidate:
         self.sec_per_blk = sec_per_blk
         self.part_blk = part_blk      # orphaned PartitionBlock, if any
         self.exact = exact
+        self.geometry = geometry      # (heads, sectors) recorded on disk
 
     def end(self):
         return self.start + self.num_secs
@@ -66,11 +68,52 @@ def _ffs_root_valid(raw, bs):
     return s == 0
 
 
-def _sfs_checksum_ok(raw):
-    s = 0
-    for (v,) in struct.iter_unpack(">I", raw):
-        s = (s + v) & 0xFFFFFFFF
-    return s == 0xFFFFFFFF
+def _long_sum(raw):
+    return sum(v for (v,) in struct.iter_unpack(">I", raw)) & 0xFFFFFFFF
+
+
+def _sfs_root(blkdev, sec, dos_type, version, k):
+    """Candidate for an SFS\\0 / SFS\\2 root block at `sec`, or None."""
+    raw = blkdev.read(sec)
+    if struct.unpack_from(">I", raw, 8)[0] != 0:       # ownblock
+        return None
+    if struct.unpack_from(">H", raw, 12)[0] != version:
+        return None
+    totalblocks, blocksize = struct.unpack_from(">2I", raw, 48)
+    if not (512 <= blocksize <= 32768 and not blocksize & (blocksize - 1)
+            and totalblocks > 0):
+        return None
+    spb = blocksize // 512
+    if sec + spb > blkdev.num_blocks:
+        return None
+    if (_long_sum(blkdev.read(sec, spb)) + k) & 0xFFFFFFFF:
+        return None
+    first, last = struct.unpack_from(">2Q", raw, 32)
+    secs = (last - first) // 512
+    if not totalblocks * spb <= secs < (totalblocks + 1) * spb:
+        secs = totalblocks * spb
+    return Candidate("sfs", sec, secs, dos_type, sec_per_blk=spb)
+
+
+def _ngfs_header(raw, sec):
+    """Candidate for an NGFS header block (`raw` = its first sector)."""
+    if len(raw) < 512 or _long_sum(raw[:512]):
+        return None
+    text = bytes(raw[8:512]).split(b"\x00", 1)[0].decode("latin-1")
+    if not text.startswith("Amiga Partition:"):
+        return None
+    params = dict(line.split(" = ", 1) for line in text.splitlines() if " = " in line)
+    try:
+        low, high, surfaces, spt, spb = (int(params[k]) for k in (
+            "LowCyl", "HighCyl", "Surfaces", "SectorsPerTrack", "SectorsPerBlock"))
+    except (KeyError, ValueError):
+        return None
+    secs = (high - low + 1) * surfaces * spt
+    if secs <= 0:
+        return None
+    # the handler ignores the environment's block size
+    return Candidate("ngfs", sec, secs, 0x4E474600, sec_per_blk=max(spb, 1),
+                     geometry=(surfaces, spt))
 
 
 def scan(blkdev, progress=None, rdb_area_secs=None):
@@ -112,22 +155,15 @@ def scan(blkdev, progress=None, rdb_area_secs=None):
             if flavor <= 7:
                 boots[pos + off // 512] = 0x444F5300 + flavor
 
-        def on_sfs(off, chunk=chunk, pos=pos):
-            raw = chunk[off : off + 512]
-            if len(raw) < 512:
-                return
-            version = struct.unpack_from(">H", raw, 12)[0]
-            ownblock = struct.unpack_from(">I", raw, 8)[0]
-            if version == 3 and ownblock == 0:
-                totalblocks, blocksize = struct.unpack_from(">2I", raw, 48)
-                if 512 <= blocksize <= 32768 and totalblocks > 0:
-                    spb = blocksize // 512
-                    anchors.append(
-                        Candidate(
-                            "sfs", pos + off // 512, totalblocks * spb,
-                            0x53465300, sec_per_blk=spb,
-                        )
-                    )
+        def on_sfs(off, dos_type, version, k, pos=pos):
+            found = _sfs_root(blkdev, pos + off // 512, dos_type, version, k)
+            if found:
+                anchors.append(found)
+
+        def on_ngfs(off, chunk=chunk, pos=pos):
+            found = _ngfs_header(chunk[off : off + 512], pos + off // 512)
+            if found:
+                anchors.append(found)
 
         def on_pfs(off, chunk=chunk, pos=pos):
             raw = chunk[off : off + 512]
@@ -160,7 +196,11 @@ def scan(blkdev, progress=None, rdb_area_secs=None):
 
         find_aligned(chunk, b"PART", on_part)
         find_aligned(chunk, b"DOS", on_dos)
-        find_aligned(chunk, b"SFS\x00", on_sfs)
+        find_aligned(chunk, b"SFS\x00",
+                     lambda off: on_sfs(off, 0x53465300, 3, 1))
+        find_aligned(chunk, b"SFS\x02",
+                     lambda off: on_sfs(off, 0x53465302, 4, 2))
+        find_aligned(chunk, b"NGF\x00", on_ngfs)
         find_aligned(chunk, b"PFS\x01", on_pfs)
         find_aligned(chunk, b"AFS\x01", on_pfs)
         find_aligned(chunk, ROOT_PAT, on_root)
@@ -232,6 +272,12 @@ def _pick_geometry(candidates, total_secs):
     """Choose heads/sectors such that all candidate starts are
     cylinder-aligned and the cylinder count fits in 16 bits."""
     starts = [c.start for c in candidates]
+    # NGFS records the geometry it was formatted with and its handler
+    # refuses to mount under any other
+    for c in candidates:
+        if c.geometry and all(s % (c.geometry[0] * c.geometry[1]) == 0
+                              for s in starts):
+            return c.geometry
     options = []
     for heads in (16, 8, 4, 2, 1, 32, 64, 128, 255):
         for sectors in (63, 32, 127, 126, 16):

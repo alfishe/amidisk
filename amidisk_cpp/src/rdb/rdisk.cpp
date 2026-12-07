@@ -1,5 +1,6 @@
 #include "rdisk.h"
 #include "../blkdev/part_blkdev.h"
+#include <algorithm>
 #include <fstream>
 
 namespace amidisk {
@@ -120,6 +121,7 @@ std::unique_ptr<RDisk> RDisk::create(std::shared_ptr<BlockDevice> blkdev, uint32
     }
     
     uint32_t cyl_blocks = heads * sectors;
+    if (!cyl_blocks) throw RDiskError("heads and sectors must not be zero");
     uint32_t cyls = blkdev->num_blocks() / cyl_blocks;
     
     if (rdb_cyls == 0) {
@@ -184,27 +186,36 @@ void RDisk::scan() {
     }
 }
 
-uint64_t RDisk::allocate_block() {
-    uint32_t high = rdsk_->high_rdsk_block;
-    if (high < rdsk_->blk_num()) high = 63; // Default
-    
-    std::vector<bool> used(high + 1, false);
-    if (rdsk_->blk_num() <= high) used[rdsk_->blk_num()] = true;
-    for (const auto& p : partitions_) {
-        if (p->part_blk().blk_num() <= high) used[p->part_blk().blk_num()] = true;
-    }
+// Which blocks of the RDB area hold something. The index range comes from the
+// RDSK block, so it is bounded here.
+std::vector<bool> RDisk::rdb_area_map() const {
+    uint64_t high = rdsk_->high_rdsk_block;
+    if (high < rdsk_->blk_num()) high = 63;  // Default
+    high = std::min<uint64_t>(high, 0xFFFF);
+    high = std::min<uint64_t>(high, blkdev_->num_blocks() ? blkdev_->num_blocks() - 1 : 0);
+
+    std::vector<bool> used(size_t(high) + 1, false);
+    auto mark = [&](uint64_t blk) {
+        if (blk < used.size()) used[size_t(blk)] = true;
+    };
+    mark(rdsk_->blk_num());
+    for (const auto& p : partitions_) mark(p->part_blk().blk_num());
     for (const auto& f : filesystems_) {
-        if (f->fshd_blk().blk_num() <= high) used[f->fshd_blk().blk_num()] = true;
-        int32_t blk_num = f->fshd_blk().seg_list_blk;
-        while (blk_num != 0 && blk_num != -1) {
-            if (blk_num <= high) used[blk_num] = true;
+        mark(f->fshd_blk().blk_num());
+        uint32_t blk_num = static_cast<uint32_t>(f->fshd_blk().seg_list_blk);
+        for (size_t n = 0; blk_num != 0 && blk_num != 0xFFFFFFFF && n < used.size(); ++n) {
+            mark(blk_num);
             LoadSegBlock lseg(blkdev_, blk_num);
             if (!lseg.read()) break;
-            blk_num = lseg.next;
+            blk_num = static_cast<uint32_t>(lseg.next);
         }
     }
-    
-    for (uint32_t i = rdsk_->rdb_blocks_lo; i <= high; ++i) {
+    return used;
+}
+
+uint64_t RDisk::allocate_block() {
+    const std::vector<bool> used = rdb_area_map();
+    for (size_t i = rdsk_->rdb_blocks_lo; i < used.size(); ++i) {
         if (!used[i]) return i;
     }
     throw RDiskError("RDB area full");
@@ -216,6 +227,7 @@ Partition* RDisk::add_partition(const std::string& drv_name, uint64_t size_bytes
     }
     
     uint64_t cyl_bytes = static_cast<uint64_t>(rdsk_->cyl_blocks) * blkdev_->sector_size();
+    if (!cyl_bytes) throw RDiskError("RDB says a cylinder has no blocks");
     uint32_t num_cyls = 0;
     uint32_t lo = 0, hi = 0;
     
@@ -374,32 +386,15 @@ void RDisk::add_filesystem(const std::string& path, uint32_t dos_type, uint16_t 
     std::ifstream file(path, std::ios::binary);
     if (!file) throw RDiskError("failed to open filesystem file: " + path);
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (data.empty()) throw RDiskError("filesystem file is empty: " + path);
     
     uint32_t bb = blkdev_->sector_size();
     uint32_t per = bb - 20; // 5 longs for header
     uint32_t nseg = (data.size() + per - 1) / per;
     
     std::vector<uint64_t> free_blks;
-    uint32_t high = rdsk_->high_rdsk_block;
-    if (high < rdsk_->blk_num()) high = 63;
-    
-    std::vector<bool> used(high + 1, false);
-    if (rdsk_->blk_num() <= high) used[rdsk_->blk_num()] = true;
-    for (const auto& p : partitions_) {
-        if (p->part_blk().blk_num() <= high) used[p->part_blk().blk_num()] = true;
-    }
-    for (const auto& f : filesystems_) {
-        if (f->fshd_blk().blk_num() <= high) used[f->fshd_blk().blk_num()] = true;
-        int32_t blk_num = f->fshd_blk().seg_list_blk;
-        while (blk_num != 0 && blk_num != -1) {
-            if (blk_num <= high) used[blk_num] = true;
-            LoadSegBlock lseg(blkdev_, blk_num);
-            if (!lseg.read()) break;
-            blk_num = lseg.next;
-        }
-    }
-    
-    for (uint32_t i = rdsk_->rdb_blocks_lo; i <= high; ++i) {
+    const std::vector<bool> used = rdb_area_map();
+    for (size_t i = rdsk_->rdb_blocks_lo; i < used.size(); ++i) {
         if (!used[i]) free_blks.push_back(i);
         if (free_blks.size() >= nseg + 1) break;
     }

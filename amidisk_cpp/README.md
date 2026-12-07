@@ -87,7 +87,8 @@ L3  fs/       Filesystem engines (common Volume interface)
               ├── volume.h     VolumeInfo, Entry, CheckReport, WriteParams
               ├── ffs          OFS/FFS DOS\0-\7 (read/write/format/check/repair)
               ├── pfs3         PFS3 (read/write/format, pfs3aio structures)
-              ├── sfs          SFS (read/write/format, AROS structures)
+              ├── sfs          SFS\0 and SFS\2 (read/write/format/check)
+              ├── ngfs         NGFS (read/write/format/check)
               └── util         shared helpers
 
     archives/ Archive streaming (tar native; lha/zip/rar/7z via host tools)
@@ -147,6 +148,22 @@ The GoogleTest suite covers:
 - RDB read/write (create, add/delete partitions, fs embed/extract)
 - FFS (read, modify, format, check, bitmap flush, perf features)
 - PFS3 (read, write)
-- SFS (read, write)
+- SFS and NGFS (read, write, format, check; parity with the Python engines)
 - RDB rescue (scan, rebuild)
 - Archive extraction (tar, external tool delegation)
+
+## Sanitizers and fuzzing
+
+```sh
+# AddressSanitizer + UBSan (use -fsanitize=thread for ThreadSanitizer)
+cmake -B build-asan -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined" \
+      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+# libFuzzer (clang); see fuzz/CMakeLists.txt for MSVC and for valgrind
+cmake -B build-fuzz -DAMIDISK_FUZZ=ON -DCMAKE_CXX_COMPILER=clang++ \
+      -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined" \
+      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+cmake --build build-fuzz --target fuzz_fs fuzz_image fuzz_input
+python3 fuzz/make_seeds.py corpus
+mkdir -p found && build-fuzz/bin/fuzz_fs found corpus/fs
+```
