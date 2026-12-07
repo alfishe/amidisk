@@ -201,6 +201,7 @@ class RarHandler(ArchiveHandler):
         if start_idx == -1 or start_idx >= len(lines):
             return entries
             
+        parsed_entries = []
         # Parse lines until we hit another dashed line or the end
         for idx in range(start_idx, len(lines)):
             line = lines[idx]

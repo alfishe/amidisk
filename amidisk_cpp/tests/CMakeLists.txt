@@ -20,6 +20,7 @@ add_executable(amidisk_tests
     test_sfs_ngfs.cpp
     test_rdb_rescue.cpp
     test_util.cpp
+    test_parity_regressions.cpp
     # test_matrix.cpp
     # test_rescue.cpp
     # test_cli.cpp

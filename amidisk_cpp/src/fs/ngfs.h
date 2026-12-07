@@ -70,6 +70,7 @@ public:
 
     void open() override;
     std::string get_label() const override { return label_; }
+    uint32_t name_limit() const override { return 254; }
     std::string dos_type_str() const override;
     bool is_read_only() const override { return read_only_; }
     VolumeInfo get_info() const override;

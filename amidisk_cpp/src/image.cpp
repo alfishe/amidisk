@@ -217,7 +217,14 @@ nlohmann::json DiskImage::get_info() const {
     info["writable"] = writable_;
 
     if (rdisk_) {
-        info["rdb_present"] = true;
+        const RDBlock& r = *rdisk_->rdsk();
+        info["rdb"] = {
+            {"rdb_block", r.blk_num()}, {"block_bytes", r.block_bytes}, {"flags", r.flags},
+            {"cylinders", r.cylinders}, {"heads", r.heads}, {"sectors", r.sectors},
+            {"cyl_blocks", r.cyl_blocks}, {"rdb_blocks_lo", r.rdb_blocks_lo},
+            {"rdb_blocks_hi", r.rdb_blocks_hi}, {"lo_cylinder", r.lo_cylinder},
+            {"hi_cylinder", r.hi_cylinder}, {"disk_vendor", r.disk_vendor},
+            {"disk_product", r.disk_product}, {"disk_revision", r.disk_revision}};
         nlohmann::json parts = nlohmann::json::array();
         for (const auto& p : rdisk_->partitions()) {
             parts.push_back(p->get_info());

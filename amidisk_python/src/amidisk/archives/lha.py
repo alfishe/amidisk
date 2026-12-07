@@ -1,5 +1,6 @@
 import sys
 import os
+import re
 import subprocess
 from datetime import datetime
 from .base import ArchiveHandler, find_executable, read_chunks
@@ -204,16 +205,19 @@ class LhaHandler(ArchiveHandler):
             line = line.strip()
             if not line:
                 continue
-            parts = line.split(None, 10)
-            if len(parts) < 11:
+            # the uid/gid column is empty for some hosts' archives, so match
+            # from the method and CRC columns outwards
+            m = re.match(
+                r"^(\S+)\s.*?(\d+)\s+\S+\s+-[a-z0-9]{3}-\s+[0-9a-fA-F]{4}\s+"
+                r"([A-Z][a-z]{2}\s+\d+\s+(?:\d{4}|\d+:\d+)) (.*)$", line)
+            if not m:
                 continue
-                
-            perm = parts[0]
+
+            perm = m.group(1)
             is_dir = perm.startswith("d") or perm == "[dir]"
-            size = int(parts[3])
-            
-            stamp_parts = parts[7:10]
-            stamp_str = " ".join(stamp_parts)
+            size = int(m.group(2))
+
+            stamp_str = " ".join(m.group(3).split())
             try:
                 if ":" in stamp_str:
                     current_year = datetime.now().year
@@ -222,12 +226,12 @@ class LhaHandler(ArchiveHandler):
                     dt = datetime.strptime(stamp_str, "%b %d %Y")
             except Exception:
                 dt = datetime.now()
-                
-            name = parts[10]
+
+            name = m.group(4).lstrip(" ")
             if name.endswith("/"):
                 is_dir = True
                 name = name[:-1]
-                
+
             entries.append({
                 "name": name,
                 "raw_name": name,

@@ -24,46 +24,9 @@ PYTHONPATH=src python3 -m amidisk.cli
 
 ## CLI
 
-Paths use Amiga notation `VOLUME:Path/To/File`; the volume is a drive
-name (`DH0`), a label (`Workbench`) or a partition index.
-
-```sh
-amidisk info IMAGE [VOL]             # containers, RDB, partitions, volumes
-amidisk ls IMAGE [VOL:path] [-l]
-amidisk cat IMAGE VOL:path/file
-amidisk extract IMAGE VOL:path DEST [-r]     # preserves mtimes
-amidisk put IMAGE HOSTFILE VOL:path [-r] [--bulk] [--comment C] [--protect bits]
-amidisk cp SRC IMAGE:VOL/path [-r] [--bulk]  # archive extraction or file/dir copy
-amidisk sync SRCDIR IMAGE:VOL/dest [--delete] [--dry-run]   # rsync-style sync
-amidisk mkdir IMAGE VOL:path [-p]
-amidisk rm IMAGE VOL:path [-r]
-amidisk mv IMAGE VOL:old VOL:new
-amidisk check IMAGE [VOL] [--deep]           # per-filesystem validation
-amidisk bench IMAGE [VOL] [--limit-files N]  # read benchmark
-
-amidisk create IMAGE --size 500M [--adf] [--format LABEL] [--dostype ffs-intl]
-amidisk format IMAGE LABEL [--volume DH0] [--dostype ofs|ffs|...|0x444F5303]
-amidisk rdb-init IMAGE [--heads N --sectors N]
-amidisk part-add IMAGE DH0 [--size 100M] [--bs 4096] [--bootable] [--format LABEL]
-amidisk part-del IMAGE DH0
-amidisk fs-extract IMAGE                     # dump embedded FSHD/LSEG drivers
-amidisk fs-add IMAGE DRIVER --dostype pfs3   # embed a bootable m68k driver
-amidisk bootblock IMAGE VOL BOOTCODE.bin     # install custom bootblock
-amidisk repair IMAGE [VOL] [--deep] [--write]
-```
-
-### Recovery tools — simulate first, write second
-
-All dangerous operations run against an in-RAM copy-on-write overlay,
-verify the outcome there, show you the evidence, and only touch the
-image with `--write`:
-
-```sh
-amidisk rdb-scan IMAGE               # find lost partitions
-amidisk rdb-rebuild IMAGE [--deep]   # simulate the rebuilt RDB
-amidisk rdb-rebuild IMAGE --write    # commit (backup + verify)
-amidisk repair IMAGE [VOL] [--deep]  # FFS bitmap rebuild
-```
+See the [command reference](../README.md#cli), shared with the C++ tool.
+`amidisk help all` prints every option. Without installing:
+`PYTHONPATH=src python3 -m amidisk`.
 
 ## Library
 
@@ -106,7 +69,7 @@ amidisk_python/
     fs/pfs3.py               native PFS3 engine (pfs3aio structures)
     fs/sfs.py                native SFS\0 and SFS\2 engine
     fs/ngfs.py               native NGFS engine
-    archives/                tar (native reader) + lha/zip/rar/7z (host-tool delegation)
+    archives/                tar, zip (native) + lha/rar/7z (host tools)
     sync.py                  rsync-style incremental sync
     tarreader.py             streaming tar reader
     image.py                 DiskImage facade: detection, volume dispatch
@@ -125,6 +88,9 @@ PYTHONPATH=src python3 -m unittest discover -s tests -t .
 
 PFS3 unit tests in `tests/pfs3/`, SFS in `tests/sfs/`, NGFS in `tests/ngfs/`. hst-imager interop
 tests skip unless the `HST_IMAGER` environment variable points at the binary.
+
+`tests/test_cli_parity.py` compares this tool with the C++ one; set
+`AMIDISK_CPP` to the C++ binary to run it.
 
 Write tests only ever run on temporary copies. The images in `../../data/`
 are never modified by the test suite or by read-only CLI commands.

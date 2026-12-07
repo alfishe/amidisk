@@ -21,6 +21,7 @@ The table below outlines the partition IDs for all common, supported filesystems
 | `PFS2` | `0x50465302` | Professional File System | PFS3 (Legacy identifier) |
 | `PFS\3` | `0x50465303` | Professional File System | PFS3 (Standard identifier) |
 | `PFS3` | `0x50465333` | Professional File System | PFS3 (Modern standard) |
+| `NGF\0` | `0x4E474600` | Next Generation File System | NGFS (AmigaOS 4) |
 | `JXFS` | `0x4A584604` | JX File System | JXFS (AmigaOS 4/MorphOS) |
 | `SWAP` | `0x53574150` | Amiga Swap Partition | SWAP (Memory/Virtual) |
 

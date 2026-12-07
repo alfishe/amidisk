@@ -58,7 +58,7 @@ class ClassicTarReader:
     def __init__(self, path):
         import tarfile
 
-        self._tf = tarfile.open(path, "r|")
+        self._tf = tarfile.open(path, "r|*")  # also gzip/bzip2/xz
         self._serial = 0
         self._cur_fh = None
 

@@ -60,14 +60,16 @@ public:
     CheckReport check(bool deep = false) override;
     void walk(const std::string& path, std::function<void(const std::string&, const PFS3Entry&)> callback);
     
-    // Write methods (unsupported for now)
+    uint32_t name_limit() const override { return std::min<uint32_t>(fnsize_ - 1, 107); }
+
+    // Write methods
     void format(const std::string& name, uint32_t dos_type = 0) override;
     void write_file(const std::string& path, std::span<const uint8_t> data, const WriteParams& params = {}) override;
     void mkdir(const std::string& path) override;
     void makedirs(const std::string& path) override;
     void delete_path(const std::string& path, bool recursive = false) override;
-    void rename(const std::string& old_path, const std::string& new_path) override { throw std::runtime_error("Unsupported"); }
-    uint32_t repair(bool apply = true) override { throw std::runtime_error("Unsupported"); }
+    void rename(const std::string& old_path, const std::string& new_path) override;
+    uint32_t repair(bool) override { throw PFS3Error("repair is not supported for PFS3 volumes"); }
 
 private:
     std::shared_ptr<BlockDevice> dev_;
@@ -138,6 +140,7 @@ private:
     std::string last_makedirs_path_;
 
     bool has_rext_ = false;
+    uint16_t fnsize_ = 32;  // longest name + 1, from the rootblock extension
     std::vector<uint8_t> rext_raw_;
 
     std::vector<uint8_t> read_blocks(uint64_t blocknr, uint32_t count);
@@ -154,7 +157,8 @@ private:
     
     const std::vector<uint8_t>& get_index_block(uint32_t nr);
     AnodeData get_anode(uint32_t anodenr);
-    std::vector<std::pair<uint32_t, uint32_t>> anode_chain(uint32_t anodenr);
+    std::vector<std::pair<uint32_t, uint32_t>> anode_chain(uint32_t anodenr);  // (length, block)
+    std::vector<std::pair<uint32_t, uint32_t>> dir_chain(uint32_t dir_anodenr);  // (anode, block)
     
     // Bitmap and Allocation
     std::pair<uint8_t*, size_t> res_bitmap_view();
@@ -189,7 +193,7 @@ private:
     void free_anode(uint32_t anodenr);
     
     // Directory Mutations
-    std::vector<uint8_t> build_direntry(int8_t etype, uint32_t anode, uint32_t fsize, const std::string& name, const std::string& comment = "", uint32_t protect = 0);
+    std::vector<uint8_t> build_direntry(int8_t etype, uint32_t anode, uint32_t fsize, const std::string& name, const std::string& comment = "", uint32_t protect = 0, int64_t mtime = 0);
     uint32_t entries_end(const std::vector<uint8_t>& raw);
     std::string entry_name(const std::vector<uint8_t>& entry_bytes);
     void add_entry(const PFS3Entry& dir_entry, const std::vector<uint8_t>& entry_bytes);
@@ -208,8 +212,13 @@ private:
     PFS3Entry resolve_dir(const std::string& path);
     std::pair<PFS3Entry, std::string> split_parent(const std::string& path);
     void delete_file_data(const PFS3Entry& entry);
+    void forget_paths();
+    std::optional<std::pair<uint32_t, PFS3Entry>> find_with_parent(const std::string& path);
     
     PFS3Entry parse_direntry(const std::vector<uint8_t>& raw, uint32_t off);
+    // A directory block whose entry list stays inside the block.
+    std::vector<uint8_t> read_dirblock(uint32_t blocknr);
+    uint32_t reserved_bitmap_longs() const;
     std::vector<PFS3Entry> dir_entries(uint32_t anodenr);
     
     PFS3Entry root_entry();

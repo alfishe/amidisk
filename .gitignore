@@ -82,6 +82,7 @@ MANIFEST
 
 # PyInstaller
 *.manifest
+!amidisk_cpp/src/utf8.manifest
 *.spec
 
 # Installer logs

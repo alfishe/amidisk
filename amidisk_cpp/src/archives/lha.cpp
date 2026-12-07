@@ -2,6 +2,10 @@
 #include <fstream>
 #include <sstream>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <regex>
 
 namespace amidisk {
 
@@ -50,92 +54,47 @@ std::vector<std::string> LhaHandler::get_extract_cmd(const std::string& raw_name
 }
 
 std::vector<ArchiveEntry> LhaHandler::parse_list_output(const std::string& output) const {
+    if (is_7z_) return parse_7z_list(output);
+
+    // permissions, [uid/gid], packed, size, ratio, method, crc, stamp, name
+    static const std::regex row(
+        R"(^(\S+)\s.*?(\d+)\s+\S+\s+-[a-z0-9]{3}-\s+[0-9a-fA-F]{4}\s+([A-Z][a-z]{2})\s+(\d+)\s+(\d{4}|\d+:\d+) (.*)$)");
+    static const std::string months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const std::time_t now = std::time(nullptr);
+    const int this_year = std::localtime(&now)->tm_year + 1900;
+
     std::vector<ArchiveEntry> entries;
     std::stringstream ss(output);
     std::string line;
-    
-    if (is_7z_) {
-        // Simple 7z parse
-        std::string current_path;
-        bool is_dir = false;
-        uint32_t size = 0;
-        
-        while (std::getline(ss, line)) {
-            if (line.empty() || line == "\r") {
-                if (!current_path.empty()) {
-                    ArchiveEntry e;
-                    e.name = current_path;
-                    e.raw_name = current_path;
-                    e.size = size;
-                    e.isdir = is_dir;
-                    e.mtime = std::chrono::system_clock::now(); // Skip parsing date for now
-                    entries.push_back(e);
-                    current_path.clear();
-                    size = 0;
-                    is_dir = false;
-                }
-                continue;
-            }
-            if (line.rfind("Path = ", 0) == 0) {
-                current_path = line.substr(7);
-                if (!current_path.empty() && current_path.back() == '\r') current_path.pop_back();
-            } else if (line.rfind("Folder = ", 0) == 0) {
-                is_dir = (line.find("+") != std::string::npos);
-            } else if (line.rfind("Size = ", 0) == 0) {
-                try { size = std::stoul(line.substr(7)); } catch (...) { size = 0; }
-            }
+    int borders = 0;
+    while (std::getline(ss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.starts_with("----------")) {
+            if (++borders == 2) break;
+            continue;
         }
-        if (!current_path.empty()) {
-            ArchiveEntry e;
-            e.name = current_path;
-            e.raw_name = current_path;
-            e.size = size;
-            e.isdir = is_dir;
-            e.mtime = std::chrono::system_clock::now();
-            entries.push_back(e);
+        std::smatch m;
+        if (borders != 1 || !std::regex_match(line, m, row)) continue;
+        ArchiveEntry e;
+        const std::string perm = m[1];
+        e.isdir = perm.starts_with("d") || perm == "[dir]";
+        e.size = std::strtoull(m[2].str().c_str(), nullptr, 10);
+        const int month = static_cast<int>(months.find(m[3].str()) / 3) + 1;
+        const int day = std::atoi(m[4].str().c_str());
+        int year = this_year, hour = 0, minute = 0;
+        if (std::sscanf(m[5].str().c_str(), "%d:%d", &hour, &minute) != 2) {
+            year = std::atoi(m[5].str().c_str());
+            hour = 0;
         }
-    } else {
-        // Lha parse
-        std::vector<std::string> lines;
-        while (std::getline(ss, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            lines.push_back(line);
+        e.mtime = wall_clock(year, month, day, hour, minute, 0);
+        e.name = m[6];
+        e.name.erase(0, e.name.find_first_not_of(' '));
+        if (!e.name.empty() && e.name.back() == '/') {
+            e.isdir = true;
+            e.name.pop_back();
         }
-        
-        std::vector<size_t> borders;
-        for (size_t i = 0; i < lines.size(); ++i) {
-            if (lines[i].rfind("----------", 0) == 0) borders.push_back(i);
-        }
-        if (borders.size() < 2) return entries;
-        
-        for (size_t i = borders[0] + 1; i < borders[1]; ++i) {
-            std::stringstream ls(lines[i]);
-            std::vector<std::string> parts;
-            std::string part;
-            while (ls >> part) {
-                parts.push_back(part);
-            }
-            if (parts.size() < 7) continue;
-            
-            std::string perm = parts[0];
-            bool is_dir = (perm[0] == 'd' || perm == "[dir]");
-            uint32_t size = 0;
-            try { size = std::stoul(parts[3]); } catch (...) {}
-            
-            std::string name = parts.back();
-            if (!name.empty() && name.back() == '/') {
-                is_dir = true;
-                name.pop_back();
-            }
-            
-            ArchiveEntry e;
-            e.name = name;
-            e.raw_name = name;
-            e.size = size;
-            e.isdir = is_dir;
-            e.mtime = std::chrono::system_clock::now();
-            entries.push_back(e);
-        }
+        e.raw_name = e.name;
+        entries.push_back(std::move(e));
     }
     return entries;
 }

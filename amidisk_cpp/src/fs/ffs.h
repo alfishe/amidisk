@@ -165,6 +165,8 @@ public:
 
     bool is_read_only() const override { return read_only_; }
     std::string get_label() const override { return label; }
+    uint32_t name_limit() const override { return max_name_len; }
+    const RepairStats* repair_stats() const override { return &repair_stats_; }
     std::string dos_type_str() const override;
     VolumeInfo get_info() const override;
     std::shared_ptr<BlockDevice>& blkdev_ref() override { return dev; }
@@ -183,6 +185,7 @@ public:
     bool intl = false;
     bool dircache = false;
     bool is_longname = false;
+    RepairStats repair_stats_;
     uint32_t max_name_len = 30;
     std::string label;
     std::unique_ptr<Bitmap> bitmap;
@@ -229,6 +232,12 @@ private:
     void fill_comment(FFSEntry& e);
     
     void unlink_entry(const FFSEntry& entry);
+    int32_t date_loc(uint32_t blk) const;
+    // dircache (DOS\4 and DOS\5): AmigaDOS lists directories from these blocks
+    std::vector<uint32_t> dc_chain(uint64_t dir_blk);
+    uint32_t write_dc_blocks(uint64_t dir_blk, const std::vector<std::vector<uint8_t>>& records);
+    void set_dircache(uint64_t dir_blk, uint32_t first);
+    void update_dircache(uint64_t dir_blk);
     void touch_dir(uint32_t dir_blk);
     std::vector<uint32_t> entry_blocks(const FFSEntry& entry);
 };

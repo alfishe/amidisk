@@ -7,6 +7,11 @@
 #include <iostream>
 #include <filesystem>
 #include <sstream>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include "../cli_util.h"
 #include <thread>
 
 #ifdef _WIN32
@@ -171,6 +176,20 @@ static std::vector<uint8_t> run_cmd_internal(const std::vector<std::string>& cmd
         for (const auto& a : cmd) args.push_back(const_cast<char*>(a.c_str()));
         args.push_back(nullptr);
 
+        // The tools convert file names by the locale; without one they would
+        // print '?' for everything outside ASCII (Python coerces it likewise).
+        const char* all = std::getenv("LC_ALL");
+        if (!all || !*all) {
+            const char* ctype = std::getenv("LC_CTYPE");
+            if (!ctype || !*ctype) ctype = std::getenv("LANG");
+            if (!ctype || !*ctype || std::string(ctype) == "C" || std::string(ctype) == "POSIX") {
+#ifdef __APPLE__
+                setenv("LC_CTYPE", "UTF-8", 1);
+#else
+                setenv("LC_CTYPE", "C.UTF-8", 1);
+#endif
+            }
+        }
         execvp(args[0], args.data());
         _exit(1);
     }
@@ -245,85 +264,106 @@ bool ExternalExtractor::test_archive() {
     }
 }
 
-std::tuple<uint32_t, uint32_t, uint64_t> ExternalExtractor::stream_to_volume(
-    Volume* vol, 
-    const std::string& base_amiga_path, 
-    uint32_t max_len, 
-    uint32_t protect, 
-    const std::string& comment
-) {
-    std::string exe = get_exe();
-    if (exe.empty()) throw std::runtime_error("Extraction tool not found");
-    
+int64_t wall_clock(int year, int month, int day, int hour, int minute, int second) {
+    using namespace std::chrono;
+    const year_month_day date{std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)},
+                              std::chrono::day{static_cast<unsigned>(day)}};
+    if (!date.ok() || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60)
+        return 0;
+    return static_cast<int64_t>(sys_days{date}.time_since_epoch().count()) * 86400 + hour * 3600 +
+           minute * 60 + second;
+}
+
+std::vector<ArchiveEntry> parse_7z_list(const std::string& output) {
+    std::vector<ArchiveEntry> entries;
+    std::stringstream ss(output);
+    std::string line;
+    std::map<std::string, std::string> fields;
+    bool in_entries = false;
+    auto finish = [&] {
+        if (in_entries && !fields["Path"].empty() && !fields.count("Type") &&
+            !fields.count("Physical Size")) {
+            ArchiveEntry e;
+            e.name = e.raw_name = fields["Path"];
+            const std::string attr = fields["Attributes"];
+            e.isdir = fields["Folder"] == "+" || attr.starts_with("d") ||
+                      attr.find('D') != std::string::npos;
+            e.size = std::strtoull(fields["Size"].c_str(), nullptr, 10);
+            int y, mo, d, h, mi, sec;
+            if (std::sscanf(fields["Modified"].c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi,
+                            &sec) == 6)
+                e.mtime = wall_clock(y, mo, d, h, mi, sec);
+            entries.push_back(std::move(e));
+        }
+        fields.clear();
+    };
+    while (std::getline(ss, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.empty()) {
+            finish();
+        } else if (line.starts_with("----------")) {
+            fields.clear();
+            in_entries = true;
+        } else if (const size_t eq = line.find(" = "); eq != std::string::npos) {
+            fields[line.substr(0, eq)] = line.substr(eq + 3);
+        }
+    }
+    finish();
+    return entries;
+}
+
+std::vector<ArchiveEntry> ExternalExtractor::list() {
+    if (get_exe().empty()) throw std::runtime_error("Extraction tool not found");
     bool success;
     std::string err_out;
-    auto list_cmd = get_list_cmd();
-    std::string out = run_command(list_cmd, success, err_out);
-    if (!success) {
-        throw std::runtime_error("failed to list archive: " + err_out);
-    }
-    
-    auto entries = parse_list_output(out);
-    
+    const std::string out = run_command(get_list_cmd(), success, err_out);
+    if (!success) throw std::runtime_error("failed to list archive: " + err_out);
+    return parse_list_output(out);
+}
+
+std::vector<uint8_t> ExternalExtractor::extract(const ArchiveEntry& entry) {
+    bool success;
+    std::string err_out;
+    auto data = run_command_binary(get_extract_cmd(entry.raw_name), success, err_out);
+    if (!success) throw std::runtime_error("failed to extract " + entry.raw_name + ": " + err_out);
+    return data;
+}
+
+std::tuple<uint32_t, uint32_t, uint64_t> ArchiveHandler::stream_to_volume(
+    Volume* vol,
+    const std::string& base_amiga_path,
+    uint32_t max_len,
+    uint32_t protect,
+    const std::string& comment
+) {
     uint32_t n = 0, dir_count = 0;
     uint64_t total_bytes = 0;
-    
-    for (const auto& entry : entries) {
-        std::string name = entry.name;
-        if (name.substr(0, 2) == "./") name = name.substr(2);
-        else if (name == ".") continue;
-        if (name.empty()) continue;
-        
-        // Truncate path parts
-        std::stringstream ss(name);
-        std::string part;
-        std::vector<std::string> parts;
+
+    for (const auto& entry : list()) {
+        std::stringstream ss(entry.name);
+        std::string part, amiga_path = base_amiga_path;
+        bool any = false;
         while (std::getline(ss, part, '/')) {
-            if (part.length() > max_len) part = part.substr(0, max_len);
-            parts.push_back(part);
+            if (part.empty() || part == ".") continue;
+            if (!amiga_path.empty() && amiga_path.back() != '/') amiga_path += "/";
+            amiga_path += truncate_name(utf8_to_amiga(part), max_len);
+            any = true;
         }
-        
-        std::string rel_amiga;
-        for (size_t i = 0; i < parts.size(); ++i) {
-            rel_amiga += parts[i];
-            if (i + 1 < parts.size()) rel_amiga += "/";
-        }
-        
-        std::string amiga_dir = base_amiga_path;
-        if (rel_amiga != ".") {
-            if (!amiga_dir.empty() && amiga_dir.back() != '/') amiga_dir += "/";
-            amiga_dir += rel_amiga;
-        }
-        
+        if (!any) continue;
+
         if (entry.isdir) {
-            if (!amiga_dir.empty()) {
-                vol->makedirs(amiga_dir);
-                dir_count++;
-            }
-        } else {
-            std::string parent_dir;
-            size_t slash = amiga_dir.find_last_of('/');
-            if (slash != std::string::npos) {
-                parent_dir = amiga_dir.substr(0, slash);
-            }
-            if (!parent_dir.empty()) {
-                vol->makedirs(parent_dir);
-            }
-            
-            auto extract_cmd = get_extract_cmd(entry.raw_name);
-            bool extract_success;
-            std::string extract_err;
-            std::vector<uint8_t> data = run_command_binary(extract_cmd, extract_success, extract_err);
-            if (!extract_success) {
-                throw std::runtime_error("failed to extract " + entry.raw_name + ": " + extract_err);
-            }
-            
-            vol->write_file(amiga_dir, data, {.protect = protect, .comment = comment});
-            n++;
-            total_bytes += data.size();
+            vol->makedirs(amiga_path);
+            dir_count++;
+            continue;
         }
+        const size_t slash = amiga_path.find_last_of('/');
+        if (slash != std::string::npos && slash > 0) vol->makedirs(amiga_path.substr(0, slash));
+        const std::vector<uint8_t> data = extract(entry);
+        vol->write_file(amiga_path, data,
+                        {.protect = protect, .comment = comment, .mtime = entry.mtime});
+        n++;
+        total_bytes += data.size();
     }
-    
     return {n, dir_count, total_bytes};
 }
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Seed corpus for the fuzzers:  make_seeds.py <out_dir>."""
 
+import gzip
+import io
 import os
 import random
 import struct
 import sys
+import zipfile
 
 
 def write(directory, name, data):
@@ -48,7 +51,21 @@ def tar_file():
     return bytes(out + bytes(1024))
 
 
+def zip_file(method):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", method) as z:
+        z.writestr("d/", b"")
+        z.writestr("d/a.txt", b"hello " * 100)
+        z.writestr("d/e/b", bytes(range(256)) * 3)
+    return buf.getvalue()
+
+
 def main(out):
+    # fuzz_input: the first byte selects the mode (value % 7)
+    for name, method in (("zip-stored", zipfile.ZIP_STORED), ("zip-deflated", zipfile.ZIP_DEFLATED)):
+        write(os.path.join(out, "input"), name, bytes([3]) + zip_file(method))
+    for i, data in enumerate((b"", b"abc" * 400, bytes(range(256)) * 20)):
+        write(os.path.join(out, "input"), "gzip%d" % i, bytes([6]) + gzip.compress(data, mtime=0))
     rnd = random.Random(1)
     for i in range(200):
         write(os.path.join(out, "fs"), "r%03d" % i, bytes(rnd.randrange(256) for _ in range(rnd.randrange(8, 200))))
@@ -77,7 +94,7 @@ def main(out):
     for mode, text in listings.items():
         write(os.path.join(out, "input"), "list%d" % mode, bytes([mode]) + text)
     write(os.path.join(out, "input"), "tar", b"\x05" + tar_file())
-    write(os.path.join(out, "input"), "tar_sfs", b"\x0b" + tar_file())
+    write(os.path.join(out, "input"), "tar_sfs", b"\x0c" + tar_file())
 
 
 if __name__ == "__main__":

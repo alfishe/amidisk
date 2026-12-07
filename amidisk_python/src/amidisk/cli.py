@@ -69,7 +69,7 @@ def human_size(n):
 
 
 def _parse_image_arg(image_arg, vol_arg=None):
-    """
+    r"""
     Parses 'path/to/image:Volume' syntax, returning (path, volume).
     Falls back to an explicit volume argument if provided.
     Windows: skip the drive letter colon (C:\...) when looking for the
@@ -98,6 +98,8 @@ def _combine_path(vol_name, path):
     """Combines a parsed volume name and an optional path back into a volume:path string."""
     path = path or ""
     if not path:
+        if ":" in vol_name:  # image:DH0:path, the AmigaDOS spelling
+            return vol_name
         if "/" in vol_name and ":" not in vol_name:
             v, p = vol_name.split("/", 1)
             return v + ":" + p
@@ -114,7 +116,7 @@ def _combine_path(vol_name, path):
 
 # ---------------------------------------------------------------- info
 def cmd_info(args):
-    img_path, vol_name = _parse_image_arg(args.image)
+    img_path, vol_name = _parse_image_arg(args.image, getattr(args, "volume", None))
 
     with open_image(img_path) as img:
         info = img.get_info()
@@ -128,6 +130,7 @@ def cmd_info(args):
             
             print("\n[ RDB Partition Configuration ]")
             print("  drive:      %s" % v.name)
+            p = {}
             if v.partition:
                 p = v.partition.get_info()
                 print("  dos type:   %s" % p.get("dos_type", "Unknown"))
@@ -268,9 +271,9 @@ def cmd_info(args):
 
 # ---------------------------------------------------------------- ls
 def cmd_ls(args):
-    img_path, vol_name = _parse_image_arg(args.image)
+    img_path, vol_name = _parse_image_arg(args.image, getattr(args, "volume", None))
     with open_image(img_path) as img:
-        vol_ref, path = img.parse_path(_combine_path(vol_name, ""))
+        vol_ref, path = img.parse_path(_combine_path(vol_name, args.path))
         vol = vol_ref.mount()
         entry = vol.resolve(path)
         entries = (
@@ -296,7 +299,7 @@ def cmd_ls(args):
 
 
 def cmd_cat(args):
-    img_path, vol_name = _parse_image_arg(args.image)
+    img_path, vol_name = _parse_image_arg(args.image, getattr(args, "volume", None))
     with open_image(img_path) as img:
         vol_ref, path = img.parse_path(_combine_path(vol_name, ""))
         vol = vol_ref.mount()
@@ -325,7 +328,7 @@ def _safe_name(name):
 
 
 def cmd_extract(args):
-    img_path, vol_name = _parse_image_arg(args.image)
+    img_path, vol_name = _parse_image_arg(args.image, getattr(args, "volume", None))
     with open_image(img_path) as img:
         # the image argument already carries "Volume/path"
         vol_ref, path = img.parse_path(_combine_path(vol_name, ""))
@@ -429,14 +432,16 @@ def cmd_cp(args):
         if entry.is_file():
             try:
                 if dst_vol.resolve(dst_path).is_dir():
-                    dst_path = dst_path.rstrip("/") + "/" + entry.name_str()
+                    dst_path = dst_path.rstrip("/") + "/" + truncate_name(
+                        entry.name_str(), getattr(dst_vol, "max_name_len", 30))
             except FSError:
                 pass
             
             stream = src_vol.read_file(entry)
             chk_stream = ChecksumStream(stream) if getattr(args, "checksum", False) else stream
             
-            dst_vol.write_file(dst_path, chk_stream, size=entry.size, protect=entry.protect, mtime=entry.mtime())
+            dst_vol.write_file(dst_path, chk_stream, size=entry.size, protect=entry.protect,
+                               comment=entry.comment, mtime=entry.mtime())
             total_bytes += entry.size
             file_count += 1
             if getattr(args, "checksum", False):
@@ -451,25 +456,43 @@ def cmd_cp(args):
             
         base_prefix = "/".join(p.decode("latin-1") for p in src_vol._split(src_path))
         base_dest = dst_path.rstrip("/")
+        # copying a directory below itself would never end
+        if src_vol_ref is dst_vol_ref or (src_vol_ref.name == dst_vol_ref.name
+                                          and os.path.samefile(img1, img2)):
+            inner = base_prefix.lower()
+            outer = base_dest.strip("/").lower()
+            if not inner or outer == inner or outer.startswith(inner + "/"):
+                print("error: cannot copy a directory into itself", file=sys.stderr)
+                return 1
         
         import contextlib as _ctxlib
         bulk_ctx = (dst_vol.bulk() if getattr(args, "bulk", False)
                     and hasattr(dst_vol, "bulk") else _ctxlib.nullcontext())
+        max_len = getattr(dst_vol, "max_name_len", 30)
+
+        def fit(path):
+            return "/".join(truncate_name(p, max_len) for p in path.split("/"))
+
         with bulk_ctx:
+         if base_dest:
+             dst_vol.makedirs(base_dest)
          for prefix, e in src_vol.walk(src_path):
             rel = prefix[len(base_prefix):].lstrip("/") if base_prefix else prefix
+            rel = fit(rel)
             amiga_dir = base_dest + ("/" + rel if rel else "") if base_dest else rel
-            
+            name = fit(e.name_str())
+
             if e.is_dir():
-                dst_dir = amiga_dir + "/" + e.name_str() if amiga_dir else e.name_str()
+                dst_dir = amiga_dir + "/" + name if amiga_dir else name
                 dst_vol.makedirs(dst_dir)
                 dir_count += 1
             elif e.is_file():
                 if amiga_dir:
                     dst_vol.makedirs(amiga_dir)
-                dst_path_full = amiga_dir + "/" + e.name_str() if amiga_dir else e.name_str()
+                dst_path_full = amiga_dir + "/" + name if amiga_dir else name
                 stream = src_vol.read_file(e)
-                dst_vol.write_file(dst_path_full, stream, size=e.size, protect=e.protect, mtime=e.mtime())
+                dst_vol.write_file(dst_path_full, stream, size=e.size, protect=e.protect,
+                                   comment=e.comment, mtime=e.mtime())
                 total_bytes += e.size
                 file_count += 1
                 print_progress(total_bytes, total_bytes, e.name_str())
@@ -482,6 +505,11 @@ def cmd_cp(args):
 def cmd_sync(args):
     from .sync import run_sync
     return run_sync(args)
+
+
+def stored_name(path):
+    """`path` as the volume keeps it: characters outside Latin-1 become '?'."""
+    return path.encode("latin-1", errors="replace").decode("latin-1")
 
 
 def truncate_name(name, max_len):
@@ -507,7 +535,8 @@ def _parse_scp_target(target):
     return None, None
 
 def cmd_put(args):
-    if args.dest is None:
+    two_args = args.dest is None
+    if two_args:
         img1, dest1 = _parse_scp_target(args.src)
         img2, dest2 = _parse_scp_target(args.image)
         
@@ -525,12 +554,21 @@ def cmd_put(args):
             print("error: invalid syntax or image not found. Use 'put image src dest' or 'put src image:dest'", file=sys.stderr)
             return 1
 
-    img_path, vol_name = _parse_image_arg(args.image)
+    img_path, vol_name = _parse_image_arg(args.image, getattr(args, "volume", None))
     with open_image(img_path, writable=True) as img:
-        vol_ref, path = img.parse_path(_combine_path(vol_name, args.dest))
+        # 'src image:DH0' names the volume; any other bare word is a file name
+        vol_ref = None
+        if (two_args and not vol_name and args.dest
+                and ":" not in args.dest and "/" not in args.dest):
+            try:
+                vol_ref, path = img.get_volume(args.dest), ""
+            except ImageError:
+                pass
+        if vol_ref is None:
+            vol_ref, path = img.parse_path(_combine_path(vol_name, args.dest))
         vol = vol_ref.mount()
         protect = str_to_protect(args.protect) if args.protect else 0
-        comment = args.comment.encode("latin-1") if args.comment else b""
+        comment = args.comment.encode("latin-1", errors="replace") if args.comment else b""
 
         max_len = getattr(vol, "max_name_len", 30)
 
@@ -554,7 +592,8 @@ def cmd_put(args):
                 elapsed = time.time() - start_time
                 print_transfer_stats(n_files, n_dirs, size, elapsed)
                 return 0
-            except Exception:
+            except Exception as e:
+                print("error: %s" % e, file=sys.stderr)
                 return 1
 
         if os.path.isfile(src):
@@ -572,7 +611,7 @@ def cmd_put(args):
                 mtime = datetime.fromtimestamp(os.path.getmtime(src))
                 size = os.path.getsize(src)
                 vol.write_file(path, fh, size=size, protect=protect, comment=comment, mtime=mtime)
-            print("wrote %s (%d bytes)" % (path, size))
+            print("wrote %s (%d bytes)" % (stored_name(path), size))
             return 0
         if os.path.isdir(src):
             if not args.recursive:
@@ -627,7 +666,7 @@ def cmd_put(args):
 
 # ---------------------------------------------------------------- mkdir / rm / mv
 def cmd_mkdir(args):
-    img_path, vol_name = _parse_image_arg(args.image)
+    img_path, vol_name = _parse_image_arg(args.image, getattr(args, "volume", None))
     with open_image(img_path, writable=True) as img:
         vol_ref, path = img.parse_path(_combine_path(vol_name, ""))
         vol = vol_ref.mount()
@@ -640,24 +679,42 @@ def cmd_mkdir(args):
 
 
 def cmd_rm(args):
-    img_path, vol_name = _parse_image_arg(args.image)
+    img_path, vol_name = _parse_image_arg(args.image, getattr(args, "volume", None))
     with open_image(img_path, writable=True) as img:
         vol_ref, path = img.parse_path(_combine_path(vol_name, ""))
         vol = vol_ref.mount()
+        if args.force:
+            try:
+                vol.resolve(path)
+            except FSError:
+                return 0
         vol.delete(path, recursive=args.recursive)
         print("deleted %s" % args.image)
     return 0
 
 
 def cmd_mv(args):
-    img_path, vn_src = _parse_image_arg(args.src)
+    if args.extra is not None:  # mv IMAGE SRC DST
+        img_path, vol_name = _parse_image_arg(args.src, args.volume)
+        with open_image(img_path, writable=True) as img:
+            name = vol_name.split(":")[0].split("/")[0]
+            vol = img.get_volume(name).mount()
+            vol.rename(args.dst, args.extra)
+            print("renamed %s -> %s" % (args.dst, args.extra))
+        return 0
+    img_path, vn_src = _parse_image_arg(args.src, args.volume)
     img_path2, vn_dst = _parse_image_arg(args.dst)
-    if img_path2 != img_path:
+    # a bare destination is a path on the source volume
+    bare = not vn_dst and img_path2 == args.dst and not os.path.exists(args.dst)
+    if not bare and img_path2 != img_path:
         print("error: mv works within one image", file=sys.stderr)
         return 1
     with open_image(img_path, writable=True) as img:
         vol_ref, src = img.parse_path(_combine_path(vn_src, ""))
-        vol_ref2, dst = img.parse_path(_combine_path(vn_dst, ""))
+        if bare:
+            vol_ref2, dst = vol_ref, args.dst
+        else:
+            vol_ref2, dst = img.parse_path(_combine_path(vn_dst, ""))
         if vol_ref is not vol_ref2:
             print("error: mv works within one volume", file=sys.stderr)
             return 1
@@ -868,26 +925,16 @@ def cmd_format(args):
     with open_image(img_path, writable=True) as img:
         vol_ref = img.get_volume(vol_name)
         
-        dos_type = None
         if getattr(args, "dostype", None):
-            dt = args.dostype
-            dos_type = DOS_TYPES.get(dt.lower())
-            if dos_type is None:
-                try:
-                    dos_type = int(dt, 0)
-                except ValueError:
-                    print("error: unknown dostype %r (use: %s)"
-                          % (dt, ", ".join(sorted(DOS_TYPES))), file=sys.stderr)
-                    return 1
+            dos_type = _parse_dostype(args.dostype)
+        elif vol_ref.partition is not None:
+            dos_type = vol_ref.partition.dos_env.dos_type
         else:
-            if vol_ref.partition is not None:
-                dos_type = vol_ref.partition.dos_env.dos_type
-            else:
-                dos_type = DOS_TYPES["ffs-intl"]
+            dos_type = DOS_TYPES["ffs-intl"]
 
         from .image import engine_for_dostype
         vol = vol_ref.raw_volume(engine_for_dostype(dos_type))
-        vol.format(args.label.encode("latin-1"), dos_type=dos_type)
+        vol.format(args.label.encode("latin-1", errors="replace"), dos_type=dos_type)
         info = vol.open().get_info()
         print("formatted %s as %r (%s, %s free)" % (
             vol_ref.name, info["label"], info["dos_type"],
@@ -902,7 +949,17 @@ def _parse_dostype(text, default=0x444F5303):
     dt = DOS_TYPES.get(text.lower())
     if dt is not None:
         return dt
-    return int(text, 0)
+    try:
+        if len(text) == 8 and not text.isdigit():
+            value = int(text, 16)  # bare identifier, e.g. 444F5303
+        else:
+            value = int(text, 0)
+    except ValueError:
+        value = 0
+    if not 0 < value <= 0xFFFFFFFF:
+        raise ValueError("unknown dostype %r (use: %s)"
+                         % (text, ", ".join(sorted(DOS_TYPES))))
+    return value
 
 
 def cmd_rdb_init(args):
@@ -938,8 +995,9 @@ def cmd_part_add(args):
             return 1
         dos_type = _parse_dostype(args.dostype)
         bs = args.bs
-        if bs % 512 or bs > 32768:
-            print("error: block size must be a multiple of 512", file=sys.stderr)
+        if bs < 512 or bs % 512 or bs > 32768:
+            print("error: block size must be a multiple of 512 (512..32768 bytes)",
+                  file=sys.stderr)
             return 1
         part = img.rdisk.add_partition(
             args.name,
@@ -1123,7 +1181,8 @@ def cmd_rdb_scan(args):
                 pct = done * 100 // total
                 print("\r  scanning... %d%%" % pct, end="", file=sys.stderr)
 
-        cands, notes = rescue.scan(dev, progress=progress)
+        cands, notes = rescue.scan(dev, progress=progress,
+                                   rdb_area_secs=args.rdb_area or None)
         if args.progress:
             print("", file=sys.stderr)
         for n in notes:
@@ -1248,7 +1307,7 @@ def cmd_repair(args):
                 print("  simulation still has errors -- NOT safe to write")
                 rc = 1
         if rc == 0 and touched and args.write:
-            if not _commit_overlay(overlay, args.image):
+            if not _commit_overlay(overlay, img_path):
                 return 1
         elif touched and not args.write:
             print(
@@ -1323,6 +1382,8 @@ def cmd_fs_add(args):
         version = None
         if args.version:
             version = tuple(int(x) for x in args.version.split("."))[:2]
+            if len(version) == 1:
+                version += (args.revision or 0,)
         try:
             fs = _embed_driver(img.rdisk, data, dos_type, version,
                                int(args.patch_flags, 0))
@@ -1345,17 +1406,26 @@ def cmd_fs_extract(args):
         if not fss:
             print("error: RDB carries no embedded filesystems", file=sys.stderr)
             return 1
+        written = 0
+        wanted = _parse_dostype(args.dostype, default=None)
+        out = args.out or args.out_file
         for fs in fss:
             if args.num is not None and fs.num != args.num:
                 continue
+            if wanted and fs.fshd_blk.dos_type != wanted:
+                continue
             data = fs.get_data()
-            name = args.out or "%s_v%s.fs" % (
+            name = out or "%s_v%s.fs" % (
                 fs.get_dos_type_str().replace("\\", "_"), fs.get_version_string()
             )
             with open(name, "wb") as fh:
                 fh.write(data)
             print("wrote %s (%d bytes, %s v%s)" % (
                 name, len(data), fs.get_dos_type_str(), fs.get_version_string()))
+            written += 1
+        if not written:
+            print("error: no matching filesystem in the RDB", file=sys.stderr)
+            return 1
     return 0
 
 
@@ -1492,8 +1562,8 @@ def main(argv=None):
     p = sub.add_parser("part-add", help="add a partition to the RDB")
     p.add_argument("image")
     p.add_argument("name", help="drive name, e.g. DH0")
-    p.add_argument("--size", help="e.g. 500M (default: all remaining space)")
-    p.add_argument("--dostype", help="ofs|ffs|ffs-intl|... or a raw hex 32-bit identifier (e.g. 0x444f5303 for DOS\\3)")
+    p.add_argument("-s", "--size", help="e.g. 500M (default: all remaining space)")
+    p.add_argument("-t", "--dostype", help="ofs|ffs|ffs-intl|... or a raw hex 32-bit identifier (e.g. 0x444f5303 for DOS\\3)")
     p.add_argument("--bs", type=int, default=512, help="fs block size (512..32768)")
     p.add_argument("--bootable", action="store_true")
     p.add_argument("--pri", type=int, default=0, help="boot priority")
@@ -1508,7 +1578,7 @@ def main(argv=None):
     )
     p.add_argument("image")
     p.add_argument("driver", help="path to the driver, e.g. pfs3aio")
-    p.add_argument("--dostype", required=True, help="pfs3|sfs|... or a raw hex 32-bit identifier (e.g. 0x50465303 for PFS\\3)")
+    p.add_argument("-t", "--dostype", required=True, help="pfs3|sfs|... or a raw hex 32-bit identifier (e.g. 0x50465303 for PFS\\3)")
     p.add_argument("--version", help="M.R override (default: parse $VER)")
     p.add_argument("--patch-flags", default="0x180")
     p.set_defaults(func=cmd_fs_add)
@@ -1524,7 +1594,7 @@ def main(argv=None):
     p.add_argument("--size", default="10M", help="image size, e.g. 100M, 1G")
     p.add_argument("--adf", action="store_true", help="880K floppy image")
     p.add_argument("--format", metavar="LABEL", help="format after creating")
-    p.add_argument("--dostype", help="ofs|ffs|ofs-intl|ffs-intl or a raw hex 32-bit identifier (e.g. 0x444f5303 for DOS\\3)")
+    p.add_argument("--dostype", help="ofs|ffs|ffs-intl|pfs3|sfs|sfs2|ngfs|... or a raw hex 32-bit identifier (e.g. 0x444f5303 for DOS\\3)")
     p.add_argument("--layout", help="Init RDB (e.g. DH0:*:ffs:System:boot) or 'default'")
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_create)
@@ -1532,14 +1602,14 @@ def main(argv=None):
     p = sub.add_parser("bootblock", help="install a custom bootblock to a partition")
     p.add_argument("image", help="e.g. disk.hdf:DH0")
     p.add_argument("bootcode", help="path to bootblock binary")
-    p.add_argument("--volume", help="partition to install to (drive name/index)")
+    p.add_argument("-v", "--volume", help="partition to install to (drive name/index)")
     p.set_defaults(func=cmd_bootblock)
 
     p = sub.add_parser("format", help="format a volume (OFS/FFS)")
     p.add_argument("image")
     p.add_argument("label")
-    p.add_argument("--volume", help="partition to format (drive name/index)")
-    p.add_argument("--dostype", help="ofs|ffs|ofs-intl|ffs-intl or a raw hex 32-bit identifier (e.g. 0x444f5303 for DOS\\3)")
+    p.add_argument("-v", "--volume", help="partition to format (drive name/index)")
+    p.add_argument("-t", "--dostype", help="ofs|ffs|ffs-intl|pfs3|sfs|sfs2|ngfs|... or a raw hex 32-bit identifier (e.g. 0x444f5303 for DOS\\3)")
     p.set_defaults(func=cmd_format)
 
     p = sub.add_parser("rdb-scan", help="scan a disk for lost partitions (overwritten RDB)")
@@ -1607,14 +1677,40 @@ def main(argv=None):
             
     p.set_defaults(func=run_help)
 
+    # shorter spellings and extra positionals, the same as in the C++ tool
+    cmds = sub.choices
+    for name in ("info", "ls", "cat", "extract", "put", "mkdir", "rm", "mv"):
+        cmds[name].add_argument("-v", "--volume", help="volume (drive name, label or index)")
+    for name in ("check", "repair"):
+        cmds[name].add_argument("-v", "--volume", dest="volume_option",
+                                help="volume (drive name, label or index)")
+    cmds["ls"].add_argument("path", nargs="?", default="",
+                            help="path (alternative to image:Volume/path)")
+    cmds["ls"].add_argument("-l", "--long", action="store_true",
+                            help="accepted for compatibility: the listing is always long")
+    cmds["mv"].add_argument("extra", nargs="?", help=argparse.SUPPRESS)
+    cmds["rdb-scan"].add_argument("--rdb-area", type=int,
+                                  help="sectors to limit the PART block search")
+    cmds["fs-add"].add_argument("--revision", type=int, help="R, when --version gives only M")
+    cmds["fs-extract"].add_argument("out_file", nargs="?", metavar="out", help="output file")
+    cmds["fs-extract"].add_argument("-t", "--dostype", help="only the driver for this dostype")
+
+    # a value such as ----rwed would otherwise be taken for an option
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for i in range(len(argv) - 2, -1, -1):
+        if argv[i] in ("--protect", "--comment") and argv[i + 1].startswith("-"):
+            argv[i : i + 2] = [argv[i] + "=" + argv[i + 1]]
     args = ap.parse_args(argv)
+    if getattr(args, "volume_option", None):
+        args.volume = args.volume_option
+    from .rdb.rdisk import RDiskError
     try:
         return args.func(args)
-    except (ImageError, FSError, BlockDeviceError) as ex:
-        print("error: %s" % ex, file=sys.stderr)
-        return 1
     except BrokenPipeError:
         return 0
+    except (ImageError, FSError, BlockDeviceError, RDiskError, ValueError, OSError) as ex:
+        print("error: %s" % ex, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ volume_report(DiskImage& img, bool list_root, bool deep) {
         snprintf(buf, sizeof(buf),
                  "  %-8s %-16s %-7s %9s used / %9s free of %9s -- %u files, %u dirs -- %s",
                  (v->name() + ":").c_str(),
-                 info.label.c_str(),
+                 ("'" + info.label + "'").c_str(),
                  info.dos_type.c_str(),
                  human_size(used_b).c_str(),
                  human_size(info.free_bytes).c_str(),

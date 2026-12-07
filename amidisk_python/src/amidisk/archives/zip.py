@@ -10,13 +10,15 @@ class ZipHandler(ArchiveHandler):
         return zipfile.is_zipfile(path)
         
     def test_archive(self):
-        print("verifying archive integrity: %s..." % self.path)
+        sys.stdout.write("verifying archive integrity: %s... " % self.path)
+        sys.stdout.flush()
         try:
             with zipfile.ZipFile(self.path, "r") as zf:
                 ret = zf.testzip()
                 if ret is not None:
                     print("error: archive verification failed on file: %s" % ret, file=sys.stderr)
                     return False
+            print("OK")
             return True
         except zipfile.BadZipFile as e:
             print("error: archive verification failed: %s" % e, file=sys.stderr)
@@ -26,6 +28,7 @@ class ZipHandler(ArchiveHandler):
         from ..cli import print_progress
         
         n = 0
+        dir_count = 0
         total_bytes = 0
         last_flush_bytes = 0
         total_archive_size = os.path.getsize(self.path)
@@ -49,6 +52,7 @@ class ZipHandler(ArchiveHandler):
                     if info.is_dir():
                         if amiga_dir:
                             vol.makedirs(amiga_dir)
+                            dir_count += 1
                     else:
                         parent_dir = "/".join(amiga_dir.split("/")[:-1])
                         if parent_dir:
@@ -71,3 +75,5 @@ class ZipHandler(ArchiveHandler):
             traceback.print_exc()
             from ..fs.ffs import FSError
             raise FSError("streaming interrupted: %s" % e)
+        print("")
+        return n, dir_count, total_bytes

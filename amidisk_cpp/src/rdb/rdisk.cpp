@@ -56,6 +56,27 @@ nlohmann::json Partition::get_info() const {
         {"mask", dos_env_.mask},
         {"num_buffer", dos_env_.num_buffer}
     };
+    info["no_mount"] = (part_blk_->flags & 2) != 0;
+
+    // Bootblock checksum: the first 1024 bytes of the partition
+    try {
+        std::vector<uint8_t> bb(1024);
+        blkdev_->read(get_byte_offset(), bb);
+        uint64_t acc = 0;
+        for (size_t i = 0; i < 256; ++i) {
+            if (i == 1) continue;
+            acc += read_be32(bb, i * 4);
+            if (acc > 0xFFFFFFFFULL) acc = (acc & 0xFFFFFFFFULL) + 1;
+        }
+        const uint32_t expected = static_cast<uint32_t>(~acc);
+        const uint32_t got = read_be32(bb, 4);
+        info["bb_chksum_match"] = got == expected;
+        info["bb_got_chksum"] = got;
+        info["bb_expected_chksum"] = expected;
+        info["bb_id"] = read_be32(bb, 0);
+    } catch (const std::exception&) {
+        // unreadable partition start: leave the fields out
+    }
     return info;
 }
 
@@ -89,7 +110,8 @@ nlohmann::json FileSystem::get_info() const {
         {"num", num_},
         {"dos_type", get_dos_type_str()},
         {"version", get_version_string()},
-        {"size", get_data().size()}
+        {"patch_flags", fshd_blk_->patch_flags},
+        {"seg_list_blk", fshd_blk_->seg_list_blk}
     };
     return info;
 }
@@ -134,7 +156,7 @@ std::unique_ptr<RDisk> RDisk::create(std::shared_ptr<BlockDevice> blkdev, uint32
     auto rdsk = RDBlock::create(blkdev, 0);
     rdsk->host_id = 7;
     rdsk->block_bytes = blkdev->sector_size();
-    rdsk->flags = 7;
+    rdsk->flags = 0x17;  // LAST | LAST_LUN | LAST_TID | DISK_ID
     rdsk->cylinders = cyls;
     rdsk->sectors = sectors;
     rdsk->heads = heads;
@@ -149,11 +171,11 @@ std::unique_ptr<RDisk> RDisk::create(std::shared_ptr<BlockDevice> blkdev, uint32
     rdsk->hi_cylinder = cyls - 1;
     rdsk->cyl_blocks = cyl_blocks;
     rdsk->auto_park_seconds = 0;
-    rdsk->high_rdsk_block = 63;
+    rdsk->high_rdsk_block = 0;  // highest block in use, raised as blocks are added
     
-    rdsk->disk_vendor = "AMIDISK ";
-    rdsk->disk_product = "VIRTUAL DRIVE   ";
-    rdsk->disk_revision = "1.0 ";
+    rdsk->disk_vendor = "AMIDISK";
+    rdsk->disk_product = "IMAGE";
+    rdsk->disk_revision = "0.1";
     rdsk->write();
     
     return std::make_unique<RDisk>(blkdev, std::move(rdsk));
@@ -189,9 +211,8 @@ void RDisk::scan() {
 // Which blocks of the RDB area hold something. The index range comes from the
 // RDSK block, so it is bounded here.
 std::vector<bool> RDisk::rdb_area_map() const {
-    uint64_t high = rdsk_->high_rdsk_block;
-    if (high < rdsk_->blk_num()) high = 63;  // Default
-    high = std::min<uint64_t>(high, 0xFFFF);
+    // the area reserved for RDB blocks (HighRDSKBlock is only the highest one in use)
+    uint64_t high = std::min<uint64_t>(rdsk_->rdb_blocks_hi, 0xFFFF);
     high = std::min<uint64_t>(high, blkdev_->num_blocks() ? blkdev_->num_blocks() - 1 : 0);
 
     std::vector<bool> used(size_t(high) + 1, false);
@@ -312,8 +333,9 @@ Partition* RDisk::add_partition(const std::string& drv_name, uint64_t size_bytes
         last_pb.write();
     } else {
         rdsk_->partition_list = blk_num;
-        rdsk_->write();
     }
+    rdsk_->high_rdsk_block = std::max<uint32_t>(rdsk_->high_rdsk_block, blk_num);
+    rdsk_->write();
     
     partitions_.push_back(std::make_unique<Partition>(blkdev_, std::move(pb), partitions_.size()));
     return partitions_.back().get();
@@ -349,8 +371,9 @@ Partition* RDisk::add_partition_exact(const std::string& drv_name, uint32_t low_
         last_pb.write();
     } else {
         rdsk_->partition_list = blk_num;
-        rdsk_->write();
     }
+    rdsk_->high_rdsk_block = std::max<uint32_t>(rdsk_->high_rdsk_block, blk_num);
+    rdsk_->write();
     
     partitions_.push_back(std::make_unique<Partition>(blkdev_, std::move(pb), partitions_.size()));
     return partitions_.back().get();
@@ -372,11 +395,14 @@ void RDisk::delete_partition(const std::string& drv_name) {
         prev.next = next;
         prev.write();
     }
-    
+
+    // scrub the orphaned block so scanners do not resurrect the partition
+    blkdev_->write(uint64_t(blk_num) * blkdev_->sector_size(),
+                   std::vector<uint8_t>(blkdev_->sector_size(), 0));
     partitions_.erase(it);
 }
 
-void RDisk::add_filesystem(const std::string& path, uint32_t dos_type, uint16_t version, uint16_t revision) {
+void RDisk::add_filesystem(const std::string& path, uint32_t dos_type, uint16_t version, uint16_t revision, uint32_t patch_flags) {
     for (const auto& f : filesystems_) {
         if (f->fshd_blk().type == dos_type) {
             throw RDiskError("filesystem for " + f->get_dos_type_str() + " already embedded");
@@ -419,9 +445,10 @@ void RDisk::add_filesystem(const std::string& path, uint32_t dos_type, uint16_t 
     fshd->next = 0xFFFFFFFF;
     fshd->version = version;
     fshd->revision = revision;
-    fshd->patch_flags = 0x180;
+    fshd->patch_flags = patch_flags;
     fshd->type = dos_type;
     fshd->seg_list_blk = free_blks[1];
+    fshd->global_vec = -1;  // per patch_flags bit 8
     fshd->write();
     
     if (!filesystems_.empty()) {
@@ -430,8 +457,10 @@ void RDisk::add_filesystem(const std::string& path, uint32_t dos_type, uint16_t 
         last_fs.write();
     } else {
         rdsk_->fs_header_list = fshd_blk_num;
-        rdsk_->write();
     }
+    rdsk_->high_rdsk_block =
+        std::max<uint32_t>(rdsk_->high_rdsk_block, static_cast<uint32_t>(free_blks[nseg]));
+    rdsk_->write();
     
     filesystems_.push_back(std::make_unique<FileSystem>(blkdev_, std::move(fshd), filesystems_.size()));
 }

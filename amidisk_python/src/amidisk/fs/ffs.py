@@ -1547,7 +1547,11 @@ class FFSVolume:
 
     def delete(self, path, recursive=False):
         self._require_writable()
-        entry = path if isinstance(path, Entry) else self.resolve(path)
+        if isinstance(path, Entry):
+            # re-read: deleting a neighbour changes this entry's chain pointer
+            entry = Entry.parse(self.read_buf(path.blk), path.blk, self.is_longname)
+        else:
+            entry = self.resolve(path)
         if entry.sec_type == ST_ROOT:
             raise FSError("cannot delete the root directory")
         if entry.sec_type == ST_USERDIR:

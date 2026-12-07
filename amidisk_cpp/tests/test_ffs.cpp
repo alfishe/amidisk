@@ -67,7 +67,7 @@ TEST(FFSVolumeTest, ReadParityFfsDc) {
     auto vol = vol_ref->mount();
     ASSERT_NE(vol, nullptr);
 
-    EXPECT_EQ(vol->dos_type_str(), "DOS\\5");
+    EXPECT_EQ(vol->dos_type_str(), "DOS\\5 (FFS-DirCache)");
 
     auto entries = vol->list_dir("");
     ASSERT_EQ(entries.size(), 2);
@@ -91,7 +91,7 @@ TEST(FFSVolumeTest, ReadParityRdb) {
     auto vol = vol_ref->mount();
     ASSERT_NE(vol, nullptr);
 
-    EXPECT_EQ(vol->dos_type_str(), "DOS\\3");
+    EXPECT_EQ(vol->dos_type_str(), "DOS\\3 (FFS-Intl)");
 
     auto entries = vol->list_dir("");
     ASSERT_EQ(entries.size(), 1);

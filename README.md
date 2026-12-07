@@ -11,7 +11,7 @@ The project ships **two implementations** of the same toolkit:
 | Implementation | Language | Role |
 |---|---|---|
 | **`amidisk_python`** | Python >= 3.9, zero dependencies | Reference implementation -- feature-complete, used as the spec |
-| **`amidisk_cpp`** | C++20 | High-performance port -- functional parity with the Python engine |
+| **`amidisk_cpp`** | C++20 | High-performance port -- same commands and on-disk results |
 
 Both share the same architecture and on-disk format knowledge, described in
 [`doc/amiga-disk-tool-architecture.md`](doc/amiga-disk-tool-architecture.md).
@@ -29,7 +29,7 @@ Both share the same architecture and on-disk format knowledge, described in
 | OFS/FFS DOS\0-\3 | Y | Y | incl. international mode, any block size 512-32K |
 | FFS DOS\4/\5 (dircache) | Y | Y | dircache chains maintained and verified |
 | FFS DOS\6/\7 (long filenames) | Y | Y | LNFS: 107-char names, overflow comment blocks |
-| PFS3 (PFS\3, PDS\3, AFS\1) | Y | Y | native read/write/format, ported from pfs3aio |
+| PFS3 (PFS\3, PDS\3, AFS\1) | Y | Y | native read/write/format, ported from pfs3aio; writing needs 512-byte blocks |
 | SFS (SFS\0) | Y | Y | native read/write/format/check, AmigaOS 3 and 4 layout |
 | SFS (SFS\2, AmigaOS 4) | Y | Y | native read/write/format/check; [format notes](doc/sfs2-format.md) |
 | NGFS (NGF\0, AmigaOS 4) | Y | Y | native read/write/format/check, hard and soft links; [format notes](doc/ngfs-format.md) |
@@ -47,10 +47,9 @@ unchanged. The trade: if the process dies mid-bulk, up to one batch of
 allocations exists only in memory -- `check` detects the state and
 `repair --write` reconstructs it on FFS; on PFS3 use pfsDoctor or re-import.
 
-**Archive extraction**: both implementations can stream `.tar` natively and
-delegate `.lha`/`.zip`/`.rar`/`.7z` to the corresponding host tools when
-installed (the archive is streamed directly into the Amiga volume -- no temp
-files, no double-copy).
+**Archive extraction**: `put` and `cp` unpack archives directly into the
+Amiga volume, keeping file dates; see the table under [CLI](#cli) for what
+each implementation reads itself.
 
 Validated against: volumes written by AmigaOS 3.2.3 itself (the sample
 images), amitools/xdftool (differential, both directions), hst-imager's
@@ -82,7 +81,7 @@ Beyond that shared foundation, amidisk adds:
 | Capability | amitools | amidisk |
 |---|---|---|
 | **PFS3 write/format** | read-only | native read/write/format |
-| **SFS write/format** | not supported | native read/write/format |
+| **SFS and NGFS write/format** | not supported | native read/write/format |
 | **RDB rescue** | not available | lost-partition scan + simulated rebuild + commit |
 | **FFS repair** | not available | bitmap rebuild with dry-run simulation |
 | **Safety model** | writes go direct to file | all destructive ops simulate in COW overlay first; `--write` commits verified blocks with backup + read-back compare |
@@ -90,8 +89,8 @@ Beyond that shared foundation, amidisk adds:
 | **VHD** | HDF/raw only | fixed read/write, dynamic read |
 | **Streaming** | buffers whole files | chunk-based read/write; `cp` never buffers a full file |
 | **Bulk import** | one-file-at-a-time metadata flush | batched bitmap/volume-date commits every 1024 ops |
-| **Archive extraction** | not available | streams `.tar` natively + delegates `.lha`/`.zip`/`.rar`/`.7z` directly into volumes |
-| **Incremental sync** | not available | rsync-style `sync` (Python) |
+| **Archive extraction** | not available | unpacks `.tar`/`.tar.gz`/`.zip`/`.lha`/`.7z`/`.rar` directly into volumes |
+| **Incremental sync** | not available | rsync-style `sync` |
 | **C++ engine** | Python only | dual Python + C++20 with functional parity |
 | **Bootblock install** | not available | `bootblock` command + bundled standard bootblocks |
 
@@ -160,7 +159,7 @@ I/O-bound on the device, not CPU-bound on the interpreter.
 | Scripting / prototyping / library embedding | **Python** (zero deps, pip install) |
 | Recovery & rescue (`rdb-scan`, `rdb-rebuild`) | **Either** (same algorithms, same results) |
 | Reading existing images (inspection, extraction) | **Either** (both saturate I/O on large files) |
-| `sync` and `bench` commands | **Python** (not yet in C++ CLI) |
+| `.tar.bz2` / `.tar.xz` imports | **Python** |
 
 ## Building
 
@@ -169,7 +168,7 @@ I/O-bound on the device, not CPU-bound on the interpreter.
 ```sh
 pip install -e ./amidisk_python
 # or run without installing:
-PYTHONPATH=amidisk_python/src python3 -m amidisk.cli
+PYTHONPATH=amidisk_python/src python3 -m amidisk
 ```
 
 ### C++
@@ -195,42 +194,67 @@ docker run --rm amidisk-linux ./build/bin/amidisk --help
 
 ## CLI
 
-Paths use Amiga notation `VOLUME:Path/To/File`; the volume is a drive
-name (`DH0`), a label (`Workbench`) or a partition index.
-
-### Command reference (shared between both implementations)
+Both implementations provide the same commands, options, output and exit
+codes, so they can be mixed freely on the same image. A location inside an
+image is written `IMAGE:VOLUME/Path/To/File`; the volume is a drive name
+(`DH0`), a label (`Workbench`) or a partition index. `IMAGE` alone works for
+images with a single volume.
 
 ```sh
-amidisk info IMAGE [VOL]             # containers, RDB, partitions, volumes
-amidisk ls IMAGE [VOL:path] [-l]
-amidisk cat IMAGE VOL:path/file
-amidisk extract IMAGE VOL:path DEST [-r]     # preserves mtimes
-amidisk put IMAGE HOSTFILE VOL:path [-r] [--bulk] [--comment C] [--protect bits]
-amidisk cp SRC IMAGE:VOL/path [-r] [--bulk]  # archive extraction or file/dir copy
-amidisk mkdir IMAGE VOL:path [-p]
-amidisk rm IMAGE VOL:path [-r]
-amidisk mv IMAGE VOL:old VOL:new
-amidisk check IMAGE [VOL] [--deep]           # per-filesystem validation
+# inspect
+amidisk info IMAGE[:VOL] [--deep] [--json]
+amidisk ls IMAGE:VOL[/dir] [--json]
+amidisk cat IMAGE:VOL/file
+amidisk check IMAGE [VOL] [--deep]
+amidisk bench IMAGE:VOL [--limit-files N] [--limit-bytes N] [--filter TEXT]
 
-amidisk create IMAGE --size 500M [--adf] [--format LABEL] [--dostype ffs-intl]
-amidisk format IMAGE LABEL [--volume DH0] [--dostype ofs|ffs|...|0x444F5303]
-amidisk rdb-init IMAGE [--heads N --sectors N]
-amidisk part-add IMAGE DH0 [--size 100M] [--bs 4096] [--bootable] [--format LABEL]
+# files
+amidisk extract IMAGE:VOL/path [DEST] [-r]                 # keeps modification times
+amidisk put SRC IMAGE:VOL/path [-r] [--bulk] [--comment C] [--protect BITS]
+amidisk put IMAGE SRC VOL/path                             # same, other argument order
+amidisk cp SRC DST [-r] [--bulk] [--checksum]              # host->image, image->host, image->image
+amidisk sync SRC DST [--delete] [-n] [-u] [--checksum] [--bulk]   # rsync-style
+amidisk mkdir IMAGE:VOL/path [-p]
+amidisk rm IMAGE:VOL/path [-r] [-f]
+amidisk mv IMAGE:VOL/old IMAGE:VOL/new
+
+# images, partitions, drivers
+amidisk create IMAGE --size 500M [--format LABEL] [--dostype DT] [--force]
+amidisk create IMAGE.adf --adf [--format LABEL] [--dostype DT]
+amidisk create IMAGE --size 4G --layout "DH0:500M:ffs-intl:System:boot,DH1:*:sfs2:Work"
+amidisk format IMAGE:VOL LABEL [--dostype DT]
+amidisk rdb-init IMAGE [--heads N] [--sectors N] [--rdb-cyls N] [--force]
+amidisk part-add IMAGE DH0 [--size 100M] [--dostype DT] [--bs 4096] [--bootable] [--pri N]
+                           [--format LABEL] [--no-auto-fs]
 amidisk part-del IMAGE DH0 [--write]
-amidisk fs-extract IMAGE                     # dump embedded FSHD/LSEG drivers
-amidisk fs-add IMAGE DRIVER --dostype pfs3   # embed a bootable m68k driver
-amidisk bootblock IMAGE VOL BOOTCODE.bin     # install custom bootblock
-amidisk repair IMAGE [VOL] [--deep] [--write] # FFS bitmap rebuild
+amidisk fs-add IMAGE DRIVER --dostype pfs3 [--version M.R]  # embed a bootable m68k driver
+amidisk fs-extract IMAGE [OUT] [--dostype DT] [--num N]
+amidisk bootblock IMAGE:VOL BOOTCODE.bin
+
+# recovery (dry run unless --write)
+amidisk repair IMAGE [VOL] [--deep] [--write]               # FFS bitmap rebuild
+amidisk rdb-scan IMAGE [--rdb-area SECTORS] [--progress]
+amidisk rdb-rebuild IMAGE [--deep] [--write] [--backup FILE]
+
+amidisk help [COMMAND|all]
 ```
 
-**Python-only commands** (not yet wired into the C++ CLI):
+`DT` is `ofs`, `ffs`, `ofs-intl`, `ffs-intl` (default), `ofs-dc`, `ffs-dc`,
+`ofs-intl-lnfs`, `ffs-intl-lnfs`, `pfs3`, `pds3`, `sfs`, `sfs2`, `ngfs`, or a
+hexadecimal DOS type such as `0x444F5303`. PFS3 needs `--bs 512` (the default).
 
-```sh
-amidisk sync SRCDIR IMAGE:VOL/dest [--delete] [--dry-run]   # rsync-style sync
-amidisk bench IMAGE [VOL] [--limit-files N] [--limit-bytes SIZE]  # read benchmark
-```
+Names are stored in the Amiga character set (Latin-1); characters outside it
+become `?`.
 
-The C++ CLI uses CLI11's built-in `--help` on every subcommand.
+**Archives.** `put` and `cp` unpack an archive straight into the volume:
+
+| Source | Python | C++ |
+|---|---|---|
+| `.tar`, `.tar.gz`, `.zip` | built in | built in |
+| `.tar.bz2`, `.tar.xz` | built in | decompress first |
+| `.lha` | `lha` or `7z` | `lha` or `7z` |
+| `.7z` | `7z` | `7z` |
+| `.rar` | `7z` or `unrar` | `7z` or `unrar` |
 
 ### Recovery tools -- simulate first, write second
 
@@ -343,7 +367,7 @@ amidisk/
 |   |   |-- fs/pfs3.py             native PFS3 (pfs3aio structures)
 |   |   |-- fs/sfs.py              native SFS\0 and SFS\2
 |   |   |-- fs/ngfs.py             native NGFS
-|   |   |-- archives/              tar (native) + lha/zip/rar/7z (host-tool delegation)
+|   |   |-- archives/              tar, zip (native) + lha/rar/7z (host tools)
 |   |   |-- sync.py                rsync-style incremental sync
 |   |   |-- image.py               DiskImage facade: detection, volume dispatch
 |   |   `-- cli.py                 amidisk CLI (reference command set)
@@ -353,10 +377,11 @@ amidisk/
 |   |-- CMakeLists.txt             CMake build (CLI11 + nlohmann/json via FetchContent)
 |   |-- docker/Dockerfile          reproducible Linux build + test
 |   |-- src/
+|   |   |-- commands.cpp/h         CLI commands (port of cli.py and sync.py)
 |   |   |-- blkdev/                BlockDevice, image_file, vhd, part_blkdev, overlay, bulk_cache
 |   |   |-- rdb/                   blocks, rdisk, rescue
 |   |   |-- fs/                    ffs, pfs3, sfs, ngfs, volume.h (common interface), util
-|   |   |-- archives/              tar (native) + lha/zip/rar/7z (host-tool delegation)
+|   |   |-- archives/              tar, gzip, zip (native) + lha/rar/7z (host tools)
 |   |   |-- image.cpp/h            DiskImage facade
 |   |   |-- safety.cpp/h           overlay simulate/verify/commit workflow
 |   |   |-- cli_util.cpp/h         human_size, parse_size, truncate_name, progress
@@ -392,6 +417,18 @@ cd amidisk_cpp && cmake --build build && ctest --test-dir build --output-on-fail
 The C++ test suite (GoogleTest) covers: block devices, RDB read/write,
 FFS read/modify/format/check, PFS3 read/write, SFS and NGFS
 (including parity with the Python engines), RDB rescue, archive extraction, bitmap flushing, and performance features.
+
+### Interchangeability of the two tools
+
+`tests/test_cli_parity.py` runs the same command sequences with the Python
+tool, with the C++ tool and with both taking turns on one image, for every
+filesystem, and compares exit codes, output, volume contents, extracted
+files and the partition table:
+
+```sh
+cd amidisk_python
+AMIDISK_CPP=../amidisk_cpp/build/bin/amidisk python3 -m unittest tests.test_cli_parity
+```
 
 Write tests only ever run on temporary copies. The images in `data/`
 are never modified by the test suite or by read-only CLI commands.

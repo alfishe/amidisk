@@ -26,7 +26,7 @@ protected:
 
 TEST_F(TestMountReal, Info) {
     EXPECT_EQ(vol->get_label(), "PFS3AIO Volume");
-    EXPECT_EQ(vol->dos_type_str(), "PFS\3"); // Wait, does Python use PFS3 or dos_type_str? The python test checked info["filesystem"] == "PFS3", but dos_type_str() returns PFS\3. Let's just check get_label().
+    EXPECT_EQ(vol->dos_type_str(), "PFS\\3 (PFS3)");
     EXPECT_TRUE(vol->is_read_only());
 }
 

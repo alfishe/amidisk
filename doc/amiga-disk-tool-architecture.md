@@ -13,7 +13,7 @@
 - Read **and write** Amiga media reliably: HDF/ADF image files, VHD images, and raw physical devices (CF cards, SD cards, IDE/SATA/SCSI disks via USB bridges or native controllers).
 - First-class **RDB** support: parse, create, edit, resize, backup/restore, partition CRUD, embedded filesystem (`FSHD`/`LSEG`) management.
 - Support hybrid layouts that are now common in the field: **MBR-wrapped RDB** (PiStorm / Emu68 SD cards), RDB-less single-volume HDFs, and plain floppy ADFs.
-- Filesystem access (list / read / write / format / check) for **OFS, FFS (DOS\0–\7), PFS3 (PFS\3, PDS\3), SFS (SFS\0, SFS\2)**.
+- Filesystem access (list / read / write / format / check) for **OFS, FFS (DOS\0–\7), PFS3 (PFS\3, PDS\3), SFS (SFS\0, SFS\2), NGFS (NGF\0)**.
 - Deterministic, verifiable, *safe* writes to physical media (locking, dismounting, verification passes, dry-run mode).
 - One codebase, three OSes: Windows, macOS, Linux (x86-64 and ARM64).
 - Usable as a **library** (embeddable in emulators, GUI tools, agents) and as a **CLI**.
@@ -21,7 +21,7 @@
 ### 1.2 Non-Goals (for v1)
 
 - Flux-level floppy formats (IPF, SCP, Greaseweazle capture) — out of scope; ADF only.
-- AmigaOS 4 / MorphOS filesystems (SFS2 64-bit variants, JXFS).
+- Other AmigaOS 4 / MorphOS filesystems (JXFS).
 - GUI (the architecture must not preclude one; CLI + library first).
 
 ---

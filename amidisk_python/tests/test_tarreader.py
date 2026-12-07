@@ -71,6 +71,16 @@ class TestTarReaders(unittest.TestCase):
         self.assertEqual(kinds.count("dir"), 2)
         self.assertEqual(kinds.count("hardlink"), 1)
 
+    def test_classic_reads_compressed(self):
+        import gzip
+
+        plain = self._synthetic_tar()
+        packed = plain + ".gz"
+        with open(plain, "rb") as src, gzip.open(packed, "wb") as dst:
+            dst.write(src.read())
+        self.addCleanup(os.remove, packed)
+        self.assertEqual(_inventory(packed, "classic"), _inventory(plain, "classic"))
+
     @unittest.skipUnless(_have_libarchive(), "libarchive unavailable")
     def test_engines_identical_synthetic(self):
         p = self._synthetic_tar()

@@ -37,49 +37,7 @@ std::vector<std::string> SevenZHandler::get_extract_cmd(const std::string& raw_n
 }
 
 std::vector<ArchiveEntry> SevenZHandler::parse_list_output(const std::string& output) const {
-    std::vector<ArchiveEntry> entries;
-    std::stringstream ss(output);
-    std::string line;
-    
-    std::string current_path;
-    bool is_dir = false;
-    uint32_t size = 0;
-    
-    while (std::getline(ss, line)) {
-        if (line.empty() || line == "\r") {
-            if (!current_path.empty()) {
-                ArchiveEntry e;
-                e.name = current_path;
-                e.raw_name = current_path;
-                e.size = size;
-                e.isdir = is_dir;
-                e.mtime = std::chrono::system_clock::now();
-                entries.push_back(e);
-                current_path.clear();
-                size = 0;
-                is_dir = false;
-            }
-            continue;
-        }
-        if (line.rfind("Path = ", 0) == 0) {
-            current_path = line.substr(7);
-            if (!current_path.empty() && current_path.back() == '\r') current_path.pop_back();
-        } else if (line.rfind("Folder = ", 0) == 0) {
-            is_dir = (line.find("+") != std::string::npos);
-        } else if (line.rfind("Size = ", 0) == 0) {
-            try { size = std::stoul(line.substr(7)); } catch (...) { size = 0; }
-        }
-    }
-    if (!current_path.empty()) {
-        ArchiveEntry e;
-        e.name = current_path;
-        e.raw_name = current_path;
-        e.size = size;
-        e.isdir = is_dir;
-        e.mtime = std::chrono::system_clock::now();
-        entries.push_back(e);
-    }
-    return entries;
+    return parse_7z_list(output);
 }
 
 } // namespace amidisk

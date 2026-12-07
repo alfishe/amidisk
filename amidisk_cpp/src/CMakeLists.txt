@@ -17,12 +17,15 @@ add_library(libamidisk STATIC
     fs/ngfs_check.cpp
     archives/tar.cpp
     archives/base.cpp
+    archives/inflate.cpp
     archives/lha.cpp
     archives/rar.cpp
     archives/sevenz.cpp
     archives/zip.cpp
     image.cpp
     cli_util.cpp
+    commands.cpp
+    md5.cpp
     safety.cpp
     output.cpp
 )
@@ -31,4 +34,7 @@ target_include_directories(libamidisk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(libamidisk PUBLIC CLI11::CLI11 nlohmann_json::nlohmann_json)
 
 add_executable(amidisk main.cpp)
+if(MSVC)
+  target_sources(amidisk PRIVATE utf8.manifest)
+endif()
 target_link_libraries(amidisk PRIVATE libamidisk)

@@ -32,38 +32,9 @@ docker run --rm amidisk-linux ./build/bin/amidisk --help
 
 ## CLI
 
-The binary supports the same `VOLUME:Path/To/File` notation as the Python
-tool. Run `amidisk --help` for the full list, or `amidisk <command> --help`
-for details on a specific subcommand.
-
-```sh
-amidisk info IMAGE [VOL]
-amidisk ls IMAGE [VOL:path] [-l]
-amidisk cat IMAGE VOL:path/file
-amidisk extract IMAGE VOL:path DEST [-r]
-amidisk put IMAGE HOSTFILE VOL:path [-r] [--bulk] [--comment C] [--protect bits]
-amidisk cp SRC IMAGE:VOL/path [-r] [--bulk]
-amidisk mkdir IMAGE VOL:path [-p]
-amidisk rm IMAGE VOL:path [-r]
-amidisk mv IMAGE VOL:old VOL:new
-amidisk check IMAGE [VOL] [--deep]
-
-amidisk create IMAGE --size 500M [--adf] [--format LABEL] [--dostype ffs-intl]
-amidisk format IMAGE LABEL [-v VOL] [-t 0x444F5303]
-amidisk rdb-init IMAGE [--heads N --sectors N]
-amidisk part-add IMAGE DH0 [--size 100M] [--bs 4096] [--bootable]
-amidisk part-del IMAGE DH0 [--write]
-amidisk fs-extract IMAGE -t 0x444F5303 DEST
-amidisk fs-add IMAGE DRIVER -t 0x444F5303
-amidisk bootblock IMAGE VOL BOOTCODE.bin
-amidisk repair IMAGE [VOL] [--write]
-amidisk rdb-scan IMAGE
-amidisk rdb-rebuild IMAGE [OUTPUT] [--write]
-```
-
-All destructive commands (`repair`, `rdb-rebuild`, `part-del`) default to
-a dry run and require `--write` to commit — matching the Python CLI.
-The `sync` and `bench` commands are Python-only.
+The commands, options, output and exit codes are those of the Python tool:
+see the [command reference](../README.md#cli). `amidisk help all` prints
+every option.
 
 ## Library
 
@@ -91,7 +62,7 @@ L3  fs/       Filesystem engines (common Volume interface)
               ├── ngfs         NGFS (read/write/format/check)
               └── util         shared helpers
 
-    archives/ Archive streaming (tar native; lha/zip/rar/7z via host tools)
+    archives/ Archive streaming (tar, gzip, zip native; lha/rar/7z via host tools)
     image.*   DiskImage facade — detection, volume dispatch
     safety.*  overlay simulate / verify / commit
 ```
@@ -150,7 +121,10 @@ The GoogleTest suite covers:
 - PFS3 (read, write)
 - SFS and NGFS (read, write, format, check; parity with the Python engines)
 - RDB rescue (scan, rebuild)
-- Archive extraction (tar, external tool delegation)
+- Archive extraction (tar, gzip, external tool delegation)
+
+The command line is tested against the Python tool by
+`amidisk_python/tests/test_cli_parity.py` (set `AMIDISK_CPP` to the binary).
 
 ## Sanitizers and fuzzing
 

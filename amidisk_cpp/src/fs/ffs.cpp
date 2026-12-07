@@ -1,4 +1,7 @@
 #include "ffs.h"
+#include <map>
+#include "meta_cache.h"
+#include "../rdb/blocks.h"
 #include "util.h"
 #include "../blkdev/bulk_cache.h"
 #include <cstring>
@@ -436,14 +439,7 @@ void FFSVolume::open() {
 }
 
 std::string FFSVolume::dos_type_str() const {
-    if (!dos_type) return "?";
-    std::string res;
-    uint32_t dt = *dos_type;
-    res += static_cast<char>(dt >> 24);
-    res += static_cast<char>((dt >> 16) & 0xFF);
-    res += static_cast<char>((dt >> 8) & 0xFF);
-    res += "\\" + std::to_string(dt & 0xFF);
-    return res;
+    return dos_type ? dos_type_to_str(*dos_type) : "?";
 }
 
 
@@ -912,6 +908,7 @@ CheckReport FFSVolume::check(bool deep) {
             auto dbuf = read_buf(dblk);
             uint32_t blk = dbuf.long_val(-2);
             std::unordered_set<uint32_t> chain;
+            std::map<uint64_t, std::vector<uint8_t>> records;
             while (blk) {
                 if (!chain.insert(blk).second) {
                     rep.errors.push_back(dpath + ": cyclic dircache chain");
@@ -925,8 +922,32 @@ CheckReport FFSVolume::check(bool deep) {
                 if (!cbuf.checksum_ok()) rep.errors.push_back(dpath + ": dircache block " + std::to_string(blk) + " checksum");
                 if (cbuf.long_val(2) != dblk) rep.errors.push_back(dpath + ": dircache block " + std::to_string(blk) + " parent mismatch");
                 mark(blk, "dircache of " + dpath);
+                size_t off = 24;
+                for (uint32_t i = 0, n = cbuf.long_val(3); i < n; ++i) {
+                    if (off + 25 > bs) {
+                        rep.errors.push_back(dpath + ": dircache record overflow");
+                        break;
+                    }
+                    const auto& d = cbuf.data_;
+                    const uint32_t hdr = (uint32_t(d[off]) << 24) | (uint32_t(d[off + 1]) << 16) |
+                                         (uint32_t(d[off + 2]) << 8) | d[off + 3];
+                    const size_t nlen = d[off + 23];
+                    if (off + 25 + nlen > bs) {
+                        rep.errors.push_back(dpath + ": dircache record overflow");
+                        break;
+                    }
+                    records[hdr].assign(d.begin() + off + 24, d.begin() + off + 24 + nlen);
+                    off += 25 + nlen + d[off + 24 + nlen];
+                    off += off & 1;
+                }
                 blk = cbuf.long_val(4);
             }
+            std::map<uint64_t, std::vector<uint8_t>> actual;
+            for (const auto& e : list_entries(dblk, false)) actual[e.blk] = e.name;
+            if (records != actual)
+                rep.errors.push_back(dpath + ": dircache disagrees with hash table (" +
+                                     std::to_string(records.size()) + " cached, " +
+                                     std::to_string(actual.size()) + " real)");
         }
     }
 
@@ -1036,14 +1057,17 @@ uint32_t FFSVolume::repair(bool apply) {
     }
 
     uint32_t fixes = 0;
+    repair_stats_ = {static_cast<uint32_t>(used.size()), 0, 0};
     for (uint32_t i = reserved; i < total; ++i) {
         const bool in_tree = used.count(i) > 0;
         const bool marked = !bitmap->is_free(i);
         if (in_tree && !marked) {
             if (apply) bitmap->set_used(i);
+            repair_stats_.alloc_missing++;
             fixes++;
         } else if (!in_tree && marked && complete) {
             if (apply) bitmap->free(i);
+            repair_stats_.lost_blocks++;
             fixes++;
         }
     }
@@ -1072,7 +1096,8 @@ void FFSVolume::now_stamp(BlockBuf& buf, int32_t long_offset, int64_t unix_ts) {
         auto tp = std::chrono::system_clock::from_time_t(unix_ts);
         amidisk::datetime_to_amiga(tp, days, mins, ticks);
     } else {
-        auto now = std::chrono::system_clock::now();
+        // the Amiga clock runs on local time
+        auto now = std::chrono::system_clock::from_time_t(meta::kAmigaEpoch + meta::amiga_now());
         amidisk::datetime_to_amiga(now, days, mins, ticks);
     }
     buf.put_long(long_offset, days);
@@ -1180,6 +1205,10 @@ void FFSVolume::format(const std::string& name, uint32_t dos_type_val) {
     now_stamp(root, -10);
     now_stamp(root, -7);
     root.put_slong(-1, 1); // ST_ROOT
+    if (dircache) {
+        root.put_long(-2, write_dc_blocks(root_blk, {}));
+        bitmap->flush();
+    }
     root.fix_checksum();
     write_buf(root_blk, root);
     
@@ -1313,12 +1342,13 @@ void FFSVolume::write_file(const std::string& path, std::span<const uint8_t> dat
     }
     // Apply explicit mtime if provided
     if (params.mtime != 0) {
-        now_stamp(buf, bs / 4 - 23, params.mtime);
+        now_stamp(buf, date_loc(hdr_blk), params.mtime);
     }
     buf.fix_checksum();
     write_buf(hdr_blk, buf);
 
     link_entry(parent.blk, hdr_blk, name);
+    update_dircache(parent.blk);
     flush_dirty_dirs();
     bitmap->flush();
 }
@@ -1424,7 +1454,7 @@ void FFSVolume::link_entry(uint32_t dir_blk, uint32_t new_blk, const std::string
     write_buf(new_blk, nbuf);
 
     dbuf.put_long(6 + h, new_blk);
-    now_stamp(dbuf, dir_blk == root_blk ? -10 : -23);
+    now_stamp(dbuf, date_loc(dir_blk));
 
     if (bulk_mode_) {
         // Defer write - store in dirty cache (checksum fixed at flush)
@@ -1469,21 +1499,99 @@ void FFSVolume::mkdir(const std::string& path) {
     write_buf(blk, buf);
 
     link_entry(parent.blk, blk, name);
+    if (dircache) {
+        flush_dirty_dirs();
+        set_dircache(blk, write_dc_blocks(blk, {}));  // a new directory has an empty cache
+        update_dircache(parent.blk);
+    }
     flush_dirty_dirs();
     bitmap->flush();
 }
 
+int32_t FFSVolume::date_loc(uint32_t blk) const {
+    // long file names occupy -23, so LNFS keeps the date at -15 (not in the root)
+    return is_longname && blk != root_blk ? -15 : -23;
+}
+
+std::vector<uint32_t> FFSVolume::dc_chain(uint64_t dir_blk) {
+    std::vector<uint32_t> chain;
+    std::unordered_set<uint32_t> seen;
+    for (uint32_t blk = read_buf(dir_blk).long_val(-2); blk;) {
+        if (!seen.insert(blk).second) throw FSError("cyclic dircache chain");
+        BlockBuf buf = read_buf(blk);
+        if (buf.long_val(0) != T_DIRCACHE) break;
+        chain.push_back(blk);
+        blk = buf.long_val(4);
+    }
+    return chain;
+}
+
+uint32_t FFSVolume::write_dc_blocks(uint64_t dir_blk, const std::vector<std::vector<uint8_t>>& records) {
+    std::vector<std::vector<uint8_t>> payloads(1);
+    std::vector<uint32_t> counts(1, 0);
+    for (const auto& r : records) {
+        if (payloads.back().size() + r.size() > bs - 24) {
+            payloads.emplace_back();
+            counts.push_back(0);
+        }
+        payloads.back().insert(payloads.back().end(), r.begin(), r.end());
+        ++counts.back();
+    }
+    std::vector<uint32_t> blocks;
+    for (size_t i = 0; i < payloads.size(); ++i) blocks.push_back(bitmap->alloc());
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        BlockBuf buf(bs);
+        buf.put_long(0, T_DIRCACHE);
+        buf.put_long(1, blocks[i]);
+        buf.put_long(2, static_cast<uint32_t>(dir_blk));
+        buf.put_long(3, counts[i]);
+        buf.put_long(4, i + 1 < blocks.size() ? blocks[i + 1] : 0);
+        std::copy(payloads[i].begin(), payloads[i].end(), buf.data_.begin() + 24);
+        buf.fix_checksum();
+        write_buf(blocks[i], buf);
+    }
+    return blocks.front();
+}
+
+void FFSVolume::set_dircache(uint64_t dir_blk, uint32_t first) {
+    BlockBuf buf = read_buf(dir_blk);
+    buf.put_long(-2, first);
+    buf.fix_checksum();
+    write_buf(dir_blk, buf);
+}
+
+void FFSVolume::update_dircache(uint64_t dir_blk) {
+    if (!dircache) return;
+    flush_dirty_dirs();  // the hash table on disk is what gets cached
+    for (uint32_t blk : dc_chain(dir_blk)) bitmap->free(blk);
+    std::vector<std::vector<uint8_t>> records;
+    for (const auto& e : list_entries(dir_blk, false)) {
+        std::vector<uint8_t> r;
+        auto put = [&](uint32_t value, int bytes) {
+            for (int i = bytes - 1; i >= 0; --i) r.push_back(uint8_t(value >> (8 * i)));
+        };
+        put(static_cast<uint32_t>(e.blk), 4);
+        put(e.sec_type == ST_FILE ? e.size : 0, 4);
+        put(e.protect, 4);
+        put(e.uid, 2);
+        put(e.gid, 2);
+        put(e.days, 2);
+        put(e.mins, 2);
+        put(e.ticks, 2);
+        put(static_cast<uint32_t>(e.sec_type), 1);
+        put(static_cast<uint32_t>(e.name.size()), 1);
+        r.insert(r.end(), e.name.begin(), e.name.end());
+        put(static_cast<uint32_t>(e.comment.size()), 1);
+        r.insert(r.end(), e.comment.begin(), e.comment.end());
+        if (r.size() & 1) r.push_back(0);
+        records.push_back(std::move(r));
+    }
+    set_dircache(dir_blk, write_dc_blocks(dir_blk, records));
+}
+
 void FFSVolume::touch_dir(uint32_t dir_blk) {
     BlockBuf buf = read_buf(dir_blk);
-    now_stamp(buf, buf.bs_ / 4 - 23); // Standard location for root or userdir dates?
-    // Wait, root block dates are at bs/4 - 10, -7, -4. Userdir dates are at -23.
-    // Let's use the helper:
-    int32_t sec_type = buf.slong_val(-1);
-    if (sec_type == ST_ROOT) {
-        now_stamp(buf, bs / 4 - 10);
-    } else {
-        now_stamp(buf, bs / 4 - 23);
-    }
+    now_stamp(buf, date_loc(dir_blk));
     buf.fix_checksum();
     write_buf(dir_blk, buf);
 }
@@ -1508,8 +1616,7 @@ void FFSVolume::unlink_entry(const FFSEntry& entry) {
     
     if (prev == 0) {
         dbuf.put_long(6 + h, entry.hash_chain);
-        int32_t sec_type = dbuf.slong_val(-1);
-        now_stamp(dbuf, sec_type == ST_ROOT ? bs / 4 - 10 : bs / 4 - 23);
+        now_stamp(dbuf, date_loc(dir_blk));
         dbuf.fix_checksum();
         write_buf(dir_blk, dbuf);
     } else {
@@ -1532,7 +1639,9 @@ std::vector<uint32_t> FFSVolume::entry_blocks(const FFSEntry& entry) {
         return blocks;
     }
     if (entry.sec_type == ST_USERDIR) {
-        return blocks; // DirCache blocks are not implemented, so just the dir block
+        if (dircache)
+            for (uint32_t dc : dc_chain(entry.blk)) blocks.push_back(dc);
+        return blocks;
     }
 
     // Walk through file header and all extension blocks, collecting:
@@ -1605,6 +1714,11 @@ void FFSVolume::makedirs(const std::string& path) {
             nbuf.fix_checksum();
             write_buf(new_blk, nbuf);
             link_entry(cur_blk, new_blk, seg);
+            if (dircache) {
+                flush_dirty_dirs();
+                set_dircache(new_blk, write_dc_blocks(new_blk, {}));
+                update_dircache(cur_blk);
+            }
             flush_dirty_dirs();
     bitmap->flush();
 
@@ -1652,6 +1766,7 @@ void FFSVolume::delete_tree(const std::string& path, bool recursive, std::unorde
     for (uint32_t b : blocks) {
         bitmap->free(b);
     }
+    update_dircache(entry.parent);
     flush_dirty_dirs();
     bitmap->flush();
 }
@@ -1718,6 +1833,8 @@ void FFSVolume::rename(const std::string& old_path, const std::string& new_path)
     write_buf(entry.blk, buf);
 
     link_entry(new_parent.blk, entry.blk, new_name);
+    update_dircache(entry.parent);
+    if (new_parent.blk != entry.parent) update_dircache(new_parent.blk);
     flush_dirty_dirs();
     bitmap->flush();
 }

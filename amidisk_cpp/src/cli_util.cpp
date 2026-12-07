@@ -82,12 +82,16 @@ uint32_t parse_dostype(const std::string& s) {
     auto it = types.find(lower);
     if (it != types.end()) return it->second;
 
-    // Try hex (with or without 0x prefix)
+    // 0x-prefixed hex, a bare 8-digit hex identifier, or decimal
+    const bool prefixed = lower.size() > 2 && lower[0] == '0' && lower[1] == 'x';
+    const std::string digits = prefixed ? lower.substr(2) : lower;
+    if (digits.empty()) return 0;
+    const bool hex = prefixed || digits.size() == 8;
+    for (unsigned char c : digits)
+        if (!(hex ? std::isxdigit(c) : std::isdigit(c))) return 0;
     try {
-        if (lower.size() > 2 && lower[0] == '0' && lower[1] == 'x') {
-            return std::stoul(lower.substr(2), nullptr, 16);
-        }
-        return std::stoul(lower, nullptr, 16);
+        const unsigned long long value = std::stoull(digits, nullptr, hex ? 16 : 10);
+        return value <= 0xFFFFFFFFULL ? static_cast<uint32_t>(value) : 0;
     } catch (...) {
         return 0;
     }
@@ -108,17 +112,20 @@ std::string amiga_to_utf8(const std::string& latin1) {
 
 std::string utf8_to_amiga(const std::string& utf8) {
     std::string out;
-    for (size_t i = 0; i < utf8.size(); ++i) {
+    for (size_t i = 0; i < utf8.size();) {
         const unsigned char c = utf8[i];
-        if (c < 0x80) {
-            out += static_cast<char>(c);
-            continue;
+        const size_t len = c < 0x80 ? 1 : c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3
+                         : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+        // not UTF-8: take the bytes as they are (already in the Amiga charset)
+        if (!len || len > utf8.size() - i) return utf8;
+        uint32_t code = len == 1 ? c : c & (0x7F >> len);
+        for (size_t k = 1; k < len; ++k) {
+            const unsigned char next = utf8[i + k];
+            if ((next & 0xC0) != 0x80) return utf8;
+            code = (code << 6) | (next & 0x3F);
         }
-        // only U+0080..U+00FF have a Latin-1 form: lead byte C2 or C3
-        if ((c != 0xC2 && c != 0xC3) || i + 1 >= utf8.size() ||
-            (static_cast<unsigned char>(utf8[i + 1]) & 0xC0) != 0x80)
-            return utf8;
-        out += static_cast<char>(((c & 0x03) << 6) | (utf8[++i] & 0x3F));
+        out += code <= 0xFF ? static_cast<char>(code) : '?';  // no Latin-1 form
+        i += len;
     }
     return out;
 }

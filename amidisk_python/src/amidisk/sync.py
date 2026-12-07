@@ -126,11 +126,11 @@ def should_update(src_info, dst_info, args, src_is_image, src_vol, dst_is_image,
     if src_info["size"] != dst_info["size"]:
         return True
         
-    if args.update:
-        return src_info["mtime"] > dst_info["mtime"]
-        
+    # whole seconds: images do not keep the host's fractions
     src_t = int(src_info["mtime"].timestamp())
     dst_t = int(dst_info["mtime"].timestamp())
+    if args.update:
+        return src_t > dst_t
     return src_t != dst_t
 
 def run_sync(args):
@@ -177,6 +177,28 @@ def run_sync(args):
             dst_vol = None
             dst_items = walk_host(img2)
             
+        # names too long for the destination volume are shortened, as put does
+        if dst_is_image:
+            from .cli import truncate_name
+            max_len = getattr(dst_vol, "max_name_len", 30)
+            fitted = {}
+            for rel, info in sorted(src_items.items()):
+                short = "/".join(truncate_name(p, max_len) for p in rel.split("/"))
+                if short in fitted:
+                    print("warning: skipping %s: same short name as %s"
+                          % (rel, fitted[short]["rel_path"]), file=sys.stderr)
+                    continue
+                fitted[short] = info
+            src_items = fitted
+
+        # Amiga names ignore case: pair them with the destination's spelling
+        if src_is_image or dst_is_image:
+            spelled = {name.lower(): name for name in dst_items}
+            for rel in src_items:
+                other = spelled.get(rel.lower())
+                if other is not None and other != rel and other not in src_items:
+                    dst_items[rel] = dst_items.pop(other)
+
         to_delete = []
         to_create_dirs = []
         to_copy_files = []
@@ -273,21 +295,23 @@ def run_sync(args):
                     total_copied_bytes += info["size"]
                     continue
                     
+                own = info["rel_path"]
                 if src_is_image and dst_is_image:
-                    spath = src_path.rstrip("/") + "/" + rel if rel else src_path
+                    spath = src_path.rstrip("/") + "/" + own if own else src_path
                     apath = dst_path.rstrip("/") + "/" + rel if rel else dst_path
                     src_entry = src_vol.resolve(spath)
                     stream = src_vol.read_file(src_entry)
                     dst_vol.write_file(
                         apath, stream, size=src_entry.size,
-                        protect=src_entry.protect, mtime=src_entry.mtime()
+                        protect=src_entry.protect, comment=src_entry.comment,
+                        mtime=src_entry.mtime()
                     )
                     print(f"synced: {rel} ({human_size(src_entry.size)})")
                     copied_files_count += 1
                     total_copied_bytes += src_entry.size
                     
                 elif src_is_image and not dst_is_image:
-                    spath = src_path.rstrip("/") + "/" + rel if rel else src_path
+                    spath = src_path.rstrip("/") + "/" + own if own else src_path
                     hpath = os.path.join(img2, rel) if rel else img2
                     src_entry = src_vol.resolve(spath)
                     os.makedirs(os.path.dirname(hpath), exist_ok=True)
@@ -301,7 +325,7 @@ def run_sync(args):
                     total_copied_bytes += src_entry.size
                     
                 elif not src_is_image and dst_is_image:
-                    spath = os.path.join(img1, rel) if rel else img1
+                    spath = os.path.join(img1, own) if own else img1
                     apath = dst_path.rstrip("/") + "/" + rel if rel else dst_path
                     parent_part = "/".join(apath.split("/")[:-1])
                     if parent_part:

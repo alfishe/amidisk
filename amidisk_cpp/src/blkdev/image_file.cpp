@@ -76,7 +76,8 @@ ImageFileBlkDev::ImageFileBlkDev(const std::string& path, bool read_only, uint32
         handle_ = CreateFileA(
             path_.c_str(),
             access,
-            FILE_SHARE_READ,  // Allow other readers
+            // a reader must let the writer that commits an overlay open the file
+            FILE_SHARE_READ | (read_only_ ? FILE_SHARE_WRITE : 0),
             nullptr,          // Default security
             creation,
             flags,
@@ -101,7 +102,7 @@ ImageFileBlkDev::ImageFileBlkDev(const std::string& path, bool read_only, uint32
         handle_ = CreateFileA(
             path_.c_str(),
             access,
-            FILE_SHARE_READ,
+            FILE_SHARE_READ | (read_only_ ? FILE_SHARE_WRITE : 0),
             nullptr,
             creation,
             flags,

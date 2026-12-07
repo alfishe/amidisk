@@ -812,7 +812,7 @@ class NGFSVolume:
     @staticmethod
     def _split(path):
         if isinstance(path, str):
-            path = path.encode("latin-1")
+            path = path.encode("latin-1", errors="replace")
         return [p for p in path.replace(b"\\", b"/").split(b"/") if p]
 
     def resolve(self, path):
@@ -1216,7 +1216,7 @@ class NGFSVolume:
 
     def set_comment(self, path, comment):
         if isinstance(comment, str):
-            comment = comment.encode("latin-1")
+            comment = comment.encode("latin-1", errors="replace")
         with self._operation():
             e = self.resolve(path)
             if e.target == self.rootdir:
@@ -1225,7 +1225,7 @@ class NGFSVolume:
 
     def make_softlink(self, path, target):
         if not isinstance(target, bytes):
-            target = target.encode("latin-1")
+            target = target.encode("latin-1", errors="replace")
         if not target or len(target) >= self.bs or b"\x00" in target:
             raise FSError("invalid link target")
         with self._operation():

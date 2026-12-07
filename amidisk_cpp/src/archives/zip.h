@@ -3,20 +3,31 @@
 
 namespace amidisk {
 
-class ZipHandler : public ExternalExtractor {
+// Zip archives, read directly: stored and deflated members, zip64.
+class ZipHandler : public ArchiveHandler {
 public:
     explicit ZipHandler(const std::string& path);
     static bool can_handle(const std::string& path);
 
+    bool test_archive() override;
+
 protected:
-    std::string get_exe() const override;
-    std::vector<std::string> get_test_cmd() const override;
-    std::vector<std::string> get_list_cmd() const override;
-    std::vector<std::string> get_extract_cmd(const std::string& raw_name) const override;
-    std::vector<ArchiveEntry> parse_list_output(const std::string& output) const override;
-    
+    std::vector<ArchiveEntry> list() override;
+    std::vector<uint8_t> extract(const ArchiveEntry& entry) override;
+
 private:
-    mutable std::string cached_exe_;
+    struct Member {
+        uint16_t flags = 0, method = 0;
+        uint32_t crc = 0;
+        uint64_t packed = 0, size = 0, offset = 0;
+    };
+
+    void load();
+
+    std::vector<uint8_t> data_;
+    std::vector<Member> members_;
+    std::vector<ArchiveEntry> entries_;
+    uint64_t base_ = 0;  // bytes in front of the archive (self-extractors)
 };
 
 } // namespace amidisk

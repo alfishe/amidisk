@@ -6,6 +6,12 @@ from .base import ArchiveHandler
 class TarHandler(ArchiveHandler):
     @classmethod
     def can_handle(cls, path):
+        # tarfile accepts anything that starts with a zero block as an empty
+        # archive: such a file is data, and must be copied as it is
+        with open(path, "rb") as fh:
+            head = fh.read(512)
+        if head == bytes(len(head)):
+            return False
         return tarfile.is_tarfile(path)
         
     def test_archive(self):

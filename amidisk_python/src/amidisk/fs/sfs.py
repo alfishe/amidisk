@@ -659,7 +659,7 @@ class SFSVolume:
     @staticmethod
     def _split(path):
         if isinstance(path, str):
-            path = path.encode("latin-1")
+            path = path.encode("latin-1", errors="replace")
         return [p for p in path.replace(b"\\", b"/").split(b"/") if p]
 
     def _key(self, name):
@@ -1479,7 +1479,7 @@ class SFSVolume:
 
     def make_softlink(self, path, target):
         if not isinstance(target, bytes):
-            target = target.encode("latin-1")
+            target = target.encode("latin-1", errors="replace")
         if not target or len(target) > self.bs - 25 or b"\x00" in target:
             raise FSError("invalid link target")
         with self._operation():

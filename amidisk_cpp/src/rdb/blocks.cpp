@@ -312,44 +312,48 @@ std::unique_ptr<FSHeaderBlock> FSHeaderBlock::create(std::shared_ptr<BlockDevice
     return b;
 }
 
+// Layout of FileSysHeaderBlock in devices/hardblocks.h: longs 6-7 are
+// reserved, DosType is long 8, the DeviceNode patch starts at long 11.
 void FSHeaderBlock::unpack() {
     host_id = get_long(3);
     next = get_long(4);
     flags = get_long(5);
-    version = (get_long(8) >> 16) & 0xFFFF;
-    revision = get_long(8) & 0xFFFF;
-    patch_flags = get_long(9);
-    type = get_long(10);
-    task = get_long(11);
-    lock = get_long(12);
-    handler = get_long(13);
-    stack_size = get_long(14);
-    priority = get_slong(15);
-    startup = get_slong(16);
-    seg_list_blk = get_slong(17);
-    global_vec = get_slong(18);
+    type = get_long(8);
+    version = (get_long(9) >> 16) & 0xFFFF;
+    revision = get_long(9) & 0xFFFF;
+    patch_flags = get_long(10);
+    node_type = get_long(11);
+    task = get_long(12);
+    lock = get_long(13);
+    handler = get_long(14);
+    stack_size = get_long(15);
+    priority = get_slong(16);
+    startup = get_slong(17);
+    seg_list_blk = get_slong(18);
+    global_vec = get_slong(19);
 }
 
 void FSHeaderBlock::pack() {
     put_long(3, host_id);
     put_long(4, next);
     put_long(5, flags);
-    
+
     put_long(6, 0); put_long(7, 0); // reserved
-    
-    put_long(8, (static_cast<uint32_t>(version) << 16) | revision);
-    put_long(9, patch_flags);
-    put_long(10, type);
-    put_long(11, task);
-    put_long(12, lock);
-    put_long(13, handler);
-    put_long(14, stack_size);
-    put_slong(15, priority);
-    put_slong(16, startup);
-    put_slong(17, seg_list_blk);
-    put_slong(18, global_vec);
-    
-    for (int i = 19; i < 64; ++i) put_long(i, 0);
+
+    put_long(8, type);
+    put_long(9, (static_cast<uint32_t>(version) << 16) | revision);
+    put_long(10, patch_flags);
+    put_long(11, node_type);
+    put_long(12, task);
+    put_long(13, lock);
+    put_long(14, handler);
+    put_long(15, stack_size);
+    put_slong(16, priority);
+    put_slong(17, startup);
+    put_slong(18, seg_list_blk);
+    put_slong(19, global_vec);
+
+    for (int i = 20; i < 64; ++i) put_long(i, 0);
 }
 
 // LoadSegBlock

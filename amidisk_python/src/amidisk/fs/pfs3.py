@@ -183,13 +183,16 @@ class PFS3Volume:
                 self.fnsize = struct.unpack_from(">H", ext, 56)[0] or 32
         # write support requires the modern feature set (any volume
         # formatted by pfs3aio/PFS3 in harddisk mode qualifies)
+        # (with larger blocks the place of the reserved bitmap is not verified)
         writable_layout = (
-            (self.options & MODE_HARDDISK)
+            self.bytes_per_block == 512
+            and (self.options & MODE_HARDDISK)
             and self.split_anodes
             and (self.options & MODE_DIR_EXTENSION)
             and self.rext is not None
         )
         self.read_only = self.dev.read_only or not writable_layout
+        self.max_name_len = min(getattr(self, "fnsize", 32) - 1, 107)
         return self
 
     def dos_type_str(self):
@@ -355,7 +358,7 @@ class PFS3Volume:
     @staticmethod
     def _split(path):
         if isinstance(path, str):
-            path = path.encode("latin-1")
+            path = path.encode("latin-1", errors="replace")
         return [p for p in path.replace(b"\\", b"/").split(b"/") if p]
 
     @staticmethod
@@ -1281,7 +1284,7 @@ class PFS3Volume:
         """Reconstruct a path for `entry` (used by recursive delete)."""
         for prefix, e in self.walk(""):
             if e.anode == entry.anode and e.name == entry.name:
-                return (prefix.encode("latin-1") + b"/" + e.name) if prefix else e.name
+                return (prefix.encode("latin-1", errors="replace") + b"/" + e.name) if prefix else e.name
         raise FSError("entry vanished: %s" % entry.name_str())
 
     def _find_parent_of(self, entry):
@@ -1336,6 +1339,8 @@ class PFS3Volume:
         if not 1 <= len(label) <= 31:
             raise FSError("invalid label length")
         bs = self.bytes_per_block
+        if bs != 512:
+            raise FSError("PFS3 format needs 512-byte blocks")
         total = self.total
         MAXSMALLDISK = 5 * 253 * 253 * 32
         MAXDISKSIZE1K = 104 * 253 * 253 * 32
@@ -1443,6 +1448,7 @@ class PFS3Volume:
         self.superindex_tab = (0,) * 16
         self.created = _dt.now()
         self.fnsize = 32
+        self.max_name_len = 31
         self._anode_cache = {}
         self._index_cache = {}
         self.read_only = False

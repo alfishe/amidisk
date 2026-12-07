@@ -75,7 +75,7 @@ public:
     Partition* add_partition_exact(const std::string& drv_name, uint32_t low_cyl, uint32_t high_cyl, uint32_t dos_type = 0x444f5303, uint32_t sec_per_blk = 1, bool bootable = false, int32_t boot_pri = 0);
     void delete_partition(const std::string& drv_name);
     
-    void add_filesystem(const std::string& path, uint32_t dos_type, uint16_t version, uint16_t revision);
+    void add_filesystem(const std::string& path, uint32_t dos_type, uint16_t version, uint16_t revision, uint32_t patch_flags = 0x180);
     void extract_filesystem(uint32_t dos_type, const std::string& out_path) const;
     
     // Internal access to the block for testing/validation

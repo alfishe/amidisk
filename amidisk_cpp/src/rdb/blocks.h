@@ -155,7 +155,8 @@ public:
     uint16_t version = 0;
     uint16_t revision = 0;
     uint32_t patch_flags = 0;
-    uint32_t type = 0;
+    uint32_t type = 0;       // DosType the handler serves
+    uint32_t node_type = 0;  // dn_Type
     uint32_t task = 0;
     uint32_t lock = 0;
     uint32_t handler = 0;

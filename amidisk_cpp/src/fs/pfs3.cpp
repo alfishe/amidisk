@@ -1,4 +1,6 @@
 #include "pfs3.h"
+#include "meta_cache.h"
+#include "../rdb/blocks.h"
 #include "util.h"
 #include <cstring>
 #include <algorithm>
@@ -105,7 +107,9 @@ void PFS3Volume::open() {
     disktype_ = read_u32(&raw[0]);
     if (disktype_ != ID_PFS_DISK && disktype_ != ID_AFS_DISK && disktype_ != ID_MUAF_DISK && 
         disktype_ != ID_MUPFS_DISK && disktype_ != ID_PFS2_DISK) {
-        throw PFS3Error("no PFS3 rootblock");
+        char text[64];
+        std::snprintf(text, sizeof(text), "no PFS3 rootblock (disktype 0x%08x)", disktype_);
+        throw PFS3Error(text);
     }
     
     options_ = read_u32(&raw[4]);
@@ -126,7 +130,10 @@ void PFS3Volume::open() {
     extension_ = read_u32(&raw[88]);
     
     rescluster_ = reserved_blksize_ / bytes_per_block_;
-    if (rescluster_ < 1) throw PFS3Error("bad reserved_blksize");
+    if (rescluster_ < 1 || reserved_blksize_ < 1024 || reserved_blksize_ % bytes_per_block_)
+        throw PFS3Error("bad reserved_blksize");
+    if (firstreserved_ > lastreserved_ || lastreserved_ >= total_)
+        throw PFS3Error("bad PFS3 reserved area");
     
     uint32_t cluster = (rblkcluster_ >= rescluster_) ? rblkcluster_ : rescluster_;
     root_raw_ = read_blocks(ROOTBLOCK, cluster);
@@ -137,25 +144,34 @@ void PFS3Volume::open() {
     split_anodes_ = (options_ & MODE_SPLITTED_ANODES) != 0;
     large_file_ = (options_ & MODE_LARGEFILE) != 0;
     
-    superindex_tab_.resize(16, 0);
+    superindex_tab_.assign(16, 0);
+    has_rext_ = false;
+    fnsize_ = 32;
     if (extension_ && (options_ & MODE_EXTENSION)) {
         auto ext = read_reserved(extension_);
         if (read_u16(&ext[0]) == EXTENSIONID) {
+            has_rext_ = true;
+            rext_raw_ = ext;
+            if (read_u16(&ext[56])) fnsize_ = read_u16(&ext[56]);
             for (int i = 0; i < 16; ++i) {
                 superindex_tab_[i] = read_u32(&ext[64 + i * 4]);
             }
         }
     }
+    // write support requires the modern feature set (any volume formatted by
+    // pfs3aio/PFS3 in harddisk mode qualifies)
+    // (with larger blocks the place of the reserved bitmap is not verified)
+    const bool writable_layout = bytes_per_block_ == 512 && (options_ & MODE_HARDDISK) && split_anodes_ &&
+                                 (options_ & MODE_DIR_EXTENSION) && has_rext_;
+    read_only_ = dev_->is_read_only() || !writable_layout;
+    drop_txn_caches();
+    forget_paths();
+    dir_cache_drop();
+    roving_ = 0;
 }
 
 std::string PFS3Volume::dos_type_str() const {
-    char buf[5] = {0};
-    uint32_t dt = dos_type_ ? dos_type_ : disktype_;
-    buf[0] = (dt >> 24) & 0xFF;
-    buf[1] = (dt >> 16) & 0xFF;
-    buf[2] = (dt >> 8) & 0xFF;
-    buf[3] = dt & 0xFF;
-    return std::string(buf);
+    return dos_type_to_str(dos_type_ ? dos_type_ : disktype_);
 }
 
 
@@ -186,9 +202,19 @@ void PFS3Volume::begin() {
     if (!roving_) roving_ = lastreserved_ + 1;
 }
 
+// Amiga stamp of `mtime` (see WriteParams::mtime); 0 means now, in local time.
+static void stamp_of(int64_t mtime, uint32_t& days, uint32_t& mins, uint32_t& ticks) {
+    const int64_t unix_time = mtime ? mtime : meta::kAmigaEpoch + meta::amiga_now();
+    datetime_to_amiga(std::chrono::system_clock::from_time_t(unix_time), days, mins, ticks);
+}
+
 void PFS3Volume::flush_meta(bool touch_root_date) {
     // Collect and sort dirty reserved blocks (bitmaps and anodes)
     std::vector<std::pair<uint32_t, std::vector<uint8_t>>> dirty;
+    for (auto* list : {&bmb_dirty_, &ab_dirty_}) {
+        std::sort(list->begin(), list->end());
+        list->erase(std::unique(list->begin(), list->end()), list->end());
+    }
     for (uint32_t s : bmb_dirty_) dirty.push_back(bmb_cache_[s]);
     for (uint32_t s : ab_dirty_) dirty.push_back(ab_cache_[s]);
     
@@ -222,10 +248,11 @@ void PFS3Volume::flush_meta(bool touch_root_date) {
     if (has_rext_) {
         write_be32(rext_raw_.data() + 8, datestamp_);
         if (touch_root_date) {
-            // Write current date (dummy for now since AmiDisk hasn't fully abstracted time)
-            write_be16(rext_raw_.data() + 16, 0); // days
-            write_be16(rext_raw_.data() + 18, 0); // mins
-            write_be16(rext_raw_.data() + 20, 0); // ticks
+            uint32_t days, mins, ticks;
+            stamp_of(0, days, mins, ticks);
+            write_be16(rext_raw_.data() + 16, days & 0xFFFF);
+            write_be16(rext_raw_.data() + 18, mins);
+            write_be16(rext_raw_.data() + 20, ticks);
         }
         write_reserved(extension_, rext_raw_);
     }
@@ -278,6 +305,16 @@ const std::vector<uint8_t>& PFS3Volume::get_index_block(uint32_t nr) {
 
 PFS3Volume::AnodeData PFS3Volume::get_anode(uint32_t anodenr) {
     if (anode_cache_.count(anodenr)) return anode_cache_[anodenr];
+    // during a write transaction, prefer the in-flight anode blocks
+    if (split_anodes_) {
+        const auto it = ab_cache_.find(anodenr >> 16);
+        const uint32_t off = anodenr & 0xFFFF;
+        if (it != ab_cache_.end() && off < anodes_per_block_) {
+            const auto& raw = it->second.second;
+            return {read_u32(&raw[16 + off * 12]), read_u32(&raw[20 + off * 12]),
+                    read_u32(&raw[24 + off * 12])};
+        }
+    }
     
     uint32_t seqnr = 0, offset = 0;
     if (split_anodes_) {
@@ -367,14 +404,53 @@ PFS3Entry PFS3Volume::parse_direntry(const std::vector<uint8_t>& raw, uint32_t o
     return e;
 }
 
+std::vector<std::pair<uint32_t, uint32_t>> PFS3Volume::dir_chain(uint32_t dir_anodenr) {
+    std::vector<std::pair<uint32_t, uint32_t>> chain;
+    uint32_t guard = 0;
+    for (uint32_t nr = dir_anodenr; nr;) {
+        if (++guard > MAX_CHAIN) throw PFS3Error("cyclic dir anode chain");
+        const AnodeData a = get_anode(nr);
+        if (a.bn != 0 && a.bn != 0xFFFFFFFF) {
+            // a directory block per cluster; a damaged length must not run away
+            for (uint32_t k = 0; k < std::min<uint32_t>(std::max<uint32_t>(a.cs, 1), 0x10000); ++k)
+                chain.push_back({nr, a.bn + k});
+        }
+        nr = a.nxt;
+    }
+    return chain;
+}
+
+std::vector<uint8_t> PFS3Volume::read_dirblock(uint32_t blocknr) {
+    auto raw = read_reserved(blocknr);
+    if (read_u16(&raw[0]) != DBLKID) throw PFS3Error("bad PFS3 dir block");
+    for (size_t off = 20; off < raw.size() && raw[off];) {
+        const size_t len = raw[off];
+        bool ok = len >= 18 && off + len <= raw.size() && 18u + raw[off + 17] <= len;
+        if (ok) {
+            size_t used = 18 + raw[off + 17];  // up to and including the name
+            if (used < len) used += 1 + raw[off + used];  // comment
+            ok = used <= len;
+            if (ok && (options_ & MODE_DIR_EXTENSION)) {
+                // optional fields are stored backwards from the flags word
+                size_t words = 1;
+                for (uint16_t flags = read_u16(&raw[off + len - 2]) & 0x7FF; flags; flags >>= 1)
+                    words += flags & 1;
+                ok = words * 2 <= len;
+            }
+        }
+        if (!ok) throw PFS3Error("damaged PFS3 directory block");
+        off += len;
+    }
+    return raw;
+}
+
 std::vector<PFS3Entry> PFS3Volume::dir_entries(uint32_t anodenr) {
     std::vector<PFS3Entry> entries;
     uint32_t cap = reserved_blksize_;
     auto chain = anode_chain(anodenr);
     for (const auto& [cs, bn] : chain) {
         for (uint32_t k = 0; k < cs; ++k) {
-            auto raw = read_reserved(bn + k);
-            if (read_u16(&raw[0]) != DBLKID) throw PFS3Error("bad PFS3 dir block");
+            auto raw = read_dirblock(bn + k);
             uint32_t off = 20;
             while (off < cap && raw[off]) {
                 entries.push_back(parse_direntry(raw, off));
@@ -446,6 +522,18 @@ std::vector<Entry> PFS3Volume::list_dir(const std::string& path) {
     auto e = resolve(path);
     if (!e.is_dir()) throw PFS3Error("not a directory");
     auto pfsentries = dir_entries(e.anode);
+    // same order as the Python engine: by ASCII-lowercased name
+    auto lower = [](std::string name) {
+        for (char& c : name)
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        return name;
+    };
+    std::stable_sort(pfsentries.begin(), pfsentries.end(), [&](const auto& a, const auto& b) {
+        const std::string x = lower(a.name), y = lower(b.name);
+        return std::lexicographical_compare(x.begin(), x.end(), y.begin(), y.end(), [](char l, char r) {
+            return static_cast<unsigned char>(l) < static_cast<unsigned char>(r);
+        });
+    });
     std::vector<Entry> entries;
     for (const auto& p : pfsentries) {
         Entry gen;
@@ -454,6 +542,7 @@ std::vector<Entry> PFS3Volume::list_dir(const std::string& path) {
         gen.size = p.size;
         gen.type = p.is_dir() ? 2 : 1;
         gen.protect = p.protect;
+        gen.blk = p.anode;
         if (p.days > 0 || p.mins > 0 || p.ticks > 0) {
             auto tp = amiga_to_datetime(p.days, p.mins, p.ticks);
             gen.mtime_unix = std::chrono::duration_cast<std::chrono::seconds>(
@@ -563,10 +652,16 @@ uint32_t PFS3Volume::numreserved() const {
     return (lastreserved_ - firstreserved_ + 1) / rescluster_;
 }
 
+uint32_t PFS3Volume::reserved_bitmap_longs() const {
+    const size_t base = bytes_per_block_ + 12;
+    return root_raw_.size() > base ? static_cast<uint32_t>((root_raw_.size() - base) / 4) : 0;
+}
+
 uint32_t PFS3Volume::alloc_reserved() {
     auto [raw, base] = res_bitmap_view();
     uint32_t nres = numreserved();
-    for (uint32_t i = 0; i < (nres + 31) / 32; ++i) {
+    const uint32_t longs = std::min((nres + 31) / 32, reserved_bitmap_longs());
+    for (uint32_t i = 0; i < longs; ++i) {
         uint32_t field = read_be32(raw + base + i * 4);
         if (!field) continue;
         for (int j = 31; j >= 0; --j) {
@@ -588,6 +683,8 @@ void PFS3Volume::free_reserved(uint32_t blocknr) {
     auto [raw, base] = res_bitmap_view();
     uint32_t idx = (blocknr - firstreserved_) / rescluster_;
     uint32_t i = idx / 32;
+    if (blocknr < firstreserved_ || blocknr > lastreserved_ || i >= reserved_bitmap_longs())
+        throw PFS3Error("PFS3 reserved block out of range");
     uint32_t j = 31 - (idx % 32);
     uint32_t field = read_be32(raw + base + i * 4);
     write_be32(raw + base + i * 4, field | (1U << j));
@@ -657,7 +754,7 @@ void PFS3Volume::set_main_bit(uint32_t blocknr, bool free) {
 std::vector<std::pair<uint32_t, uint32_t>> PFS3Volume::alloc_main(uint32_t count) {
     if (count > blocksfree_) throw PFS3Error("PFS3 volume full");
     
-    uint32_t total_blocks = disksize_ ? disksize_ : total_;
+    uint32_t total_blocks = static_cast<uint32_t>(disksize_ ? std::min<uint64_t>(disksize_, total_) : total_);
     uint32_t start = bitmapstart();
     std::vector<std::pair<uint32_t, uint32_t>> runs;
     uint32_t got = 0;
@@ -710,6 +807,8 @@ std::vector<std::pair<uint32_t, uint32_t>> PFS3Volume::alloc_main(uint32_t count
 }
 
 void PFS3Volume::free_main_run(uint32_t start, uint32_t length) {
+    if (start < bitmapstart() || uint64_t(start) + length > total_)
+        throw PFS3Error("PFS3 data run out of volume");
     for (uint32_t i = 0; i < length; ++i) {
         set_main_bit(start + i, true);
     }
@@ -806,6 +905,7 @@ std::pair<uint32_t, std::vector<uint8_t>>& PFS3Volume::anode_block(uint32_t seqn
 void PFS3Volume::save_anode(uint32_t anodenr, uint32_t cs, uint32_t bn, uint32_t nxt) {
     uint32_t seqnr = anodenr >> 16;
     uint32_t offset = anodenr & 0xFFFF;
+    if (offset >= anodes_per_block_) throw PFS3Error("PFS3 anode offset out of range");
     auto& [ablk, araw] = anode_block(seqnr, true);
     write_be32(&araw[16 + offset * 12], cs);
     write_be32(&araw[20 + offset * 12], bn);
@@ -821,7 +921,7 @@ std::optional<uint32_t> PFS3Volume::try_alloc_anode_in(uint32_t s) {
         if (!ablk2) return std::nullopt; // should not happen
         
         for (uint32_t k = 0; k < anodes_per_block_; ++k) {
-            if (s == 0 && k <= 2) continue; // ANODE_ROOTDIR etc
+            if (s == 0 && k <= ANODE_ROOTDIR) continue;  // reserved anodes
             uint32_t cs = read_be32(&araw2[16 + k * 12]);
             uint32_t bn = read_be32(&araw2[20 + k * 12]);
             uint32_t nxt = read_be32(&araw2[24 + k * 12]);
@@ -833,7 +933,7 @@ std::optional<uint32_t> PFS3Volume::try_alloc_anode_in(uint32_t s) {
         }
     } else {
         for (uint32_t k = 0; k < anodes_per_block_; ++k) {
-            if (s == 0 && k <= 2) continue;
+            if (s == 0 && k <= ANODE_ROOTDIR) continue;
             uint32_t cs = read_be32(&araw1[16 + k * 12]);
             uint32_t bn = read_be32(&araw1[20 + k * 12]);
             uint32_t nxt = read_be32(&araw1[24 + k * 12]);
@@ -864,8 +964,10 @@ void PFS3Volume::free_anode(uint32_t anodenr) {
     save_anode(anodenr, 0, 0, 0);
 }
 
-std::vector<uint8_t> PFS3Volume::build_direntry(int8_t etype, uint32_t anode, uint32_t fsize, const std::string& name, const std::string& comment, uint32_t protect) {
-    if (name.length() < 1 || name.length() > 107) throw PFS3Error("invalid PFS3 name length");
+std::vector<uint8_t> PFS3Volume::build_direntry(int8_t etype, uint32_t anode, uint32_t fsize, const std::string& name, const std::string& comment, uint32_t protect, int64_t mtime) {
+    if (name.length() < 1 || name.length() > name_limit()) throw PFS3Error("invalid PFS3 name length " + std::to_string(name.length()));
+    for (unsigned char c : name)
+        if (c < 32) throw PFS3Error("invalid characters in name");
     if (name.find('/') != std::string::npos || name.find(':') != std::string::npos) throw PFS3Error("invalid characters in name");
     
     std::string comm = comment.substr(0, 79);
@@ -877,9 +979,11 @@ std::vector<uint8_t> PFS3Volume::build_direntry(int8_t etype, uint32_t anode, ui
     uint8_t buf[16];
     write_be32(&buf[0], anode);
     write_be32(&buf[4], fsize);
-    write_be16(&buf[8], 0); // days
-    write_be16(&buf[10], 0); // mins
-    write_be16(&buf[12], 0); // ticks
+    uint32_t days, mins, ticks;
+    stamp_of(mtime, days, mins, ticks);
+    write_be16(&buf[8], days & 0xFFFF);
+    write_be16(&buf[10], mins);
+    write_be16(&buf[12], ticks);
     buf[14] = protect & 0xFF;
     buf[15] = name.length();
     entry.insert(entry.end(), buf, buf + 16);
@@ -914,7 +1018,7 @@ void PFS3Volume::add_entry(const PFS3Entry& dir_entry, const std::vector<uint8_t
     if (dir_tail_.count(dir_entry.anode)) {
         auto tail = dir_tail_[dir_entry.anode];
         if (tail.end + entry_bytes.size() + 1 <= reserved_blksize_) {
-            auto raw = read_reserved(tail.bn);
+            auto raw = read_dirblock(tail.bn);
             if (entries_end(raw) == tail.end) {
                 std::copy(entry_bytes.begin(), entry_bytes.end(), raw.begin() + tail.end);
                 if (tail.end + entry_bytes.size() < reserved_blksize_) {
@@ -929,10 +1033,10 @@ void PFS3Volume::add_entry(const PFS3Entry& dir_entry, const std::vector<uint8_t
         dir_tail_.erase(dir_entry.anode);
     }
     
-    auto chain = anode_chain(dir_entry.anode);
+    auto chain = dir_chain(dir_entry.anode);
     uint32_t parent = dirblock_parent(dir_entry.anode);
     for (auto& [nr, bn] : chain) {
-        auto raw = read_reserved(bn);
+        auto raw = read_dirblock(bn);
         uint32_t end = entries_end(raw);
         if (end + entry_bytes.size() + 1 <= reserved_blksize_) {
             std::copy(entry_bytes.begin(), entry_bytes.end(), raw.begin() + end);
@@ -970,8 +1074,8 @@ void PFS3Volume::add_entry(const PFS3Entry& dir_entry, const std::vector<uint8_t
 }
 
 uint32_t PFS3Volume::dirblock_parent(uint32_t dir_anodenr) {
-    if (dir_anodenr == 2) return 0; // ANODE_ROOTDIR
-    auto chain = anode_chain(dir_anodenr);
+    if (dir_anodenr == ANODE_ROOTDIR) return 0;
+    auto chain = dir_chain(dir_anodenr);
     if (chain.empty()) return 0;
     auto raw = read_reserved(chain[0].second);
     return read_be32(&raw[16]);
@@ -986,8 +1090,8 @@ std::string PFS3Volume::upper_key(const std::string& name) const {
 std::unordered_set<std::string>& PFS3Volume::dir_names(uint32_t dir_anodenr) {
     if (dir_index_.count(dir_anodenr)) return dir_index_[dir_anodenr];
     std::unordered_set<std::string> names;
-    for (auto& [nr, bn] : anode_chain(dir_anodenr)) {
-        auto raw = read_reserved(bn);
+    for (auto& [nr, bn] : dir_chain(dir_anodenr)) {
+        auto raw = read_dirblock(bn);
         uint32_t off = 20;
         while (off < reserved_blksize_ && raw[off]) {
             uint32_t nlen = raw[off + 17];
@@ -1011,8 +1115,8 @@ void PFS3Volume::dir_cache_drop(std::optional<uint32_t> dir_anodenr) {
 
 std::optional<PFS3Volume::DirLocation> PFS3Volume::locate_entry(uint32_t dir_anodenr, const std::string& name) {
     if (!dir_names(dir_anodenr).count(upper_key(name))) return std::nullopt;
-    for (auto& [nr, bn] : anode_chain(dir_anodenr)) {
-        auto raw = read_reserved(bn);
+    for (auto& [nr, bn] : dir_chain(dir_anodenr)) {
+        auto raw = read_dirblock(bn);
         uint32_t off = 20;
         while (off < reserved_blksize_ && raw[off]) {
             auto e = parse_direntry(raw, off);
@@ -1036,7 +1140,7 @@ PFS3Entry PFS3Volume::remove_entry(uint32_t dir_anodenr, const std::string& name
     uint32_t off = loc->off;
     PFS3Entry e = loc->entry;
     
-    auto raw = read_reserved(bn);
+    auto raw = read_dirblock(bn);
     uint32_t size = raw[off];
     uint32_t end = entries_end(raw);
     
@@ -1045,7 +1149,7 @@ PFS3Entry PFS3Volume::remove_entry(uint32_t dir_anodenr, const std::string& name
     write_reserved(bn, raw);
     
     if (raw[20] == 0) { // empty block
-        auto chain = anode_chain(dir_anodenr);
+        auto chain = dir_chain(dir_anodenr);
         for (size_t i = 0; i < chain.size(); ++i) {
             if (chain[i].second == bn && i > 0) {
                 uint32_t prev_nr = chain[i - 1].first;
@@ -1124,8 +1228,64 @@ void PFS3Volume::makedirs(const std::string& path) {
     }
 }
 
-void PFS3Volume::delete_path(const std::string& path, bool recursive) {
+void PFS3Volume::forget_paths() {
+    last_split_key_.clear();
+    last_split_parent_.reset();
+    last_makedirs_path_.clear();
+}
+
+// The entry at `path` with the anode of the directory that holds it.
+std::optional<std::pair<uint32_t, PFS3Entry>> PFS3Volume::find_with_parent(const std::string& path) {
+    auto [parent, name] = split_parent(path);
+    auto loc = locate_entry(parent.anode, name);
+    if (!loc) return std::nullopt;
+    return std::pair(parent.anode, loc->entry);
+}
+
+void PFS3Volume::rename(const std::string& old_path, const std::string& new_path) {
     begin();
+    forget_paths();
+    if (split_path(old_path).empty()) throw PFS3Error("cannot rename the root directory");
+    const auto found = find_with_parent(old_path);
+    if (!found) throw PFS3Error("not found: " + old_path);
+    const auto [old_parent, entry] = *found;
+
+    forget_paths();
+    auto [new_parent, new_name] = split_parent(new_path);
+    const auto clash = locate_entry(new_parent.anode, new_name);
+    if (clash && clash->entry.anode != entry.anode)
+        throw PFS3Error("destination exists: " + new_path);
+    if (entry.is_dir()) {  // no move into its own subtree
+        uint32_t p = new_parent.anode;
+        for (int guard = 0; p && guard < 10000; ++guard) {
+            if (p == entry.anode) throw PFS3Error("cannot move a directory into itself");
+            p = dirblock_parent(p);
+        }
+    }
+    // build the new record first: an invalid name must not lose the entry
+    const auto unix_time = std::chrono::duration_cast<std::chrono::seconds>(
+        amiga_to_datetime(entry.days, entry.mins, entry.ticks).time_since_epoch()).count();
+    const auto record = build_direntry(entry.type, entry.anode, static_cast<uint32_t>(entry.size),
+                                       new_name, entry.comment, entry.protect & 0xFF, unix_time);
+    remove_entry(old_parent, entry.name);
+    add_entry(new_parent, record);
+    if (entry.is_dir() && new_parent.anode != old_parent) {
+        // fix the parent pointer in all of the moved directory's blocks
+        for (const auto& [nr, bn] : dir_chain(entry.anode)) {
+            auto raw = read_reserved(bn);
+            write_be32(&raw[16], new_parent.anode);
+            write_reserved(bn, raw);
+        }
+    }
+    dir_cache_drop();
+    forget_paths();
+    commit();
+}
+
+void PFS3Volume::delete_path(const std::string& path, bool recursive) {
+    if (split_path(path).size() > 128) throw PFS3Error("directory tree too deep");
+    begin();
+    forget_paths();
     auto [parent, name] = split_parent(path);
     auto loc = locate_entry(parent.anode, name);
     if (!loc) throw PFS3Error("not found: " + path);
@@ -1137,14 +1297,21 @@ void PFS3Volume::delete_path(const std::string& path, bool recursive) {
         } else {
             auto entries = dir_entries(loc->entry.anode);
             for (const auto& e : entries) {
+                // a damaged name would resolve back to this directory: endless recursion
+                if (e.name.empty() || e.name.find('/') != std::string::npos)
+                    throw PFS3Error("damaged name in directory: " + path);
                 delete_path(path + "/" + e.name, true);
             }
         }
         
-        auto chain = anode_chain(loc->entry.anode);
-        for (auto& [nr, bn] : chain) {
-            free_reserved(bn);
+        begin();  // the children committed their own changes
+        forget_paths();
+        for (const auto& [nr, bn] : dir_chain(loc->entry.anode)) free_reserved(bn);
+        uint32_t guard = 0;
+        for (uint32_t nr = loc->entry.anode; nr && ++guard <= MAX_CHAIN;) {
+            const uint32_t next = get_anode(nr).nxt;
             free_anode(nr);
+            nr = next;
         }
         dir_cache_drop(loc->entry.anode);
         remove_entry(parent.anode, name);
@@ -1221,7 +1388,7 @@ void PFS3Volume::write_file(const std::string& path, std::span<const uint8_t> da
         throw;
     }
     
-    auto entry = build_direntry(ST_FILE, anodenr, size, name, params.comment, 0);
+    auto entry = build_direntry(ST_FILE, anodenr, size, name, params.comment, params.protect, params.mtime);
     add_entry(parent, entry);
     commit();
 }
@@ -1231,6 +1398,7 @@ void PFS3Volume::format(const std::string& label, uint32_t dos_type) {
     if (label.empty() || label.length() > 31) throw PFS3Error("invalid label length");
     
     uint32_t bs = bytes_per_block_;
+    if (bs != 512) throw PFS3Error("PFS3 format needs 512-byte blocks");
     uint32_t tot = total_;
     uint64_t MAXSMALLDISK = 5ULL * 253 * 253 * 32;
     uint64_t MAXDISKSIZE1K = 104ULL * 253 * 253 * 32;
@@ -1348,7 +1516,11 @@ void PFS3Volume::format(const std::string& label, uint32_t dos_type) {
     superindex_tab_.assign(16, 0);
     small_indexblocks_.assign(99, 0);
     has_rext_ = true;
+    fnsize_ = 32;
     read_only_ = false;
+    forget_paths();
+    dir_cache_drop();
+    roving_ = 0;
     
     std::vector<uint8_t> rext(resblocksize, 0);
     write_be16(&rext[0], EXTENSIONID);

@@ -90,12 +90,23 @@ struct CheckReport {
     std::vector<std::string> warnings;
 };
 
+// What the last repair() found.
+struct RepairStats {
+    uint32_t used_blocks = 0;    // blocks reachable from the tree
+    uint32_t alloc_missing = 0;  // in use but marked free
+    uint32_t lost_blocks = 0;    // marked used but unreachable
+};
+
 class Volume {
 public:
+    // nullptr: the filesystem cannot be repaired here
+    virtual const RepairStats* repair_stats() const { return nullptr; }
     virtual ~Volume() = default;
 
     virtual std::string dos_type_str() const = 0;
     virtual std::string get_label() const = 0;
+    // Longest object name the filesystem stores, in bytes.
+    virtual uint32_t name_limit() const { return 107; }
     virtual bool is_read_only() const = 0;
 
     virtual std::vector<Entry> list_dir(const std::string& path) = 0;
