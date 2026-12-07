@@ -56,7 +56,7 @@ class SevenZipHandler(ArchiveHandler):
         
         try:
             for entry in entries:
-                name = entry["name"]
+                name = entry["name"].replace(os.sep, "/")  # 7z, unrar on Windows
                 if name.startswith("./"):
                     name = name[2:]
                 elif name == ".":
@@ -112,8 +112,8 @@ class SevenZipHandler(ArchiveHandler):
         return n, dir_count, total_bytes
 
     def _parse_7z_list(self, exe):
-        cmd = [exe, "l", "-slt", self.path]
-        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+        cmd = [exe, "l", "-slt", "-sccUTF-8", self.path]
+        res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             raise RuntimeError("7z list failed: %s" % res.stderr)
             

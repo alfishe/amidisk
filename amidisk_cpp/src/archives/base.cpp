@@ -3,6 +3,7 @@
 #include "rar.h"
 #include "sevenz.h"
 #include "zip.h"
+#include <algorithm>
 #include <stdexcept>
 #include <iostream>
 #include <filesystem>
@@ -318,7 +319,12 @@ std::vector<ArchiveEntry> ExternalExtractor::list() {
     std::string err_out;
     const std::string out = run_command(get_list_cmd(), success, err_out);
     if (!success) throw std::runtime_error("failed to list archive: " + err_out);
-    return parse_list_output(out);
+    auto entries = parse_list_output(out);
+#ifdef _WIN32
+    // 7z and unrar print their own separator; raw_name stays as listed
+    for (auto& e : entries) std::replace(e.name.begin(), e.name.end(), '\\', '/');
+#endif
+    return entries;
 }
 
 std::vector<uint8_t> ExternalExtractor::extract(const ArchiveEntry& entry) {

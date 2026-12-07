@@ -464,16 +464,19 @@ class Disks(CliParity):
             "repair|%s" % image,
         ]], [image])
 
-    def external(self, archive, tools):
+    def external(self, archive, tools, expect=()):
         if not any(shutil.which(t) for t in tools):
             self.skipTest("no tool for %s" % archive)
-        self.compare([s.split("|") for s in [
+        steps = [s.split("|") for s in [
             "create|plain.hdf|--size|2M|--format|Plain",
             "put|%s|plain.hdf:Plain/in" % archive,
             "ls|plain.hdf:Plain/in",
             "extract|-r|plain.hdf:Plain|out",
             "check|plain.hdf",
-        ]], ["plain.hdf"])
+        ] + ["cat|plain.hdf:Plain/in/" + path for path in expect]]
+        # both tools agreeing is not enough: the files must be where they belong
+        for step, _, rc, _, err in self.compare(steps, ["plain.hdf"]):
+            self.assertEqual(rc, 0, "%s: %s" % (" ".join(step), err))
 
     def test_version(self):
         self.compare([["--version"]], [])
@@ -482,7 +485,8 @@ class Disks(CliParity):
         self.external("driver.lha", ["lha", "7z", "7za"])
 
     def test_7z(self):
-        self.external("seven.7z", ["7z"])
+        self.external("seven.7z", ["7z"],
+                      ["tree/sub/two.txt", "tree/sub/deeper/caf\u00e9.txt"])
 
     def test_create_variants(self):
         self.compare([s.split("|") for s in [

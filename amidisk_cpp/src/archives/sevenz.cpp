@@ -29,7 +29,7 @@ std::vector<std::string> SevenZHandler::get_test_cmd() const {
 }
 
 std::vector<std::string> SevenZHandler::get_list_cmd() const {
-    return {get_exe(), "l", "-slt", path_};
+    return {get_exe(), "l", "-slt", "-sccUTF-8", path_};
 }
 
 std::vector<std::string> SevenZHandler::get_extract_cmd(const std::string& raw_name) const {

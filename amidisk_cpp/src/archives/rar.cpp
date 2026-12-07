@@ -37,7 +37,7 @@ std::vector<std::string> RarHandler::get_test_cmd() const {
 
 std::vector<std::string> RarHandler::get_list_cmd() const {
     if (exe_type_ == "7z") {
-        return {get_exe(), "l", "-slt", path_};
+        return {get_exe(), "l", "-slt", "-sccUTF-8", path_};
     } else {
         return {get_exe(), "v", path_};
     }
