@@ -1,0 +1,165 @@
+# Builds and tests the release archives. A "v*" tag also publishes them as a
+# GitHub release; a manual run only leaves them as workflow artifacts.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        shell: bash
+        run: |
+          py=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' amidisk_python/src/amidisk/__init__.py)
+          toml=$(sed -n 's/^version = "\(.*\)"/\1/p' amidisk_python/pyproject.toml)
+          cpp=$(sed -n 's/^project(amidisk_cpp VERSION \([0-9.]*\) .*/\1/p' amidisk_cpp/CMakeLists.txt)
+          echo "python=$py pyproject=$toml cpp=$cpp ref=$GITHUB_REF_NAME"
+          test -n "$py" && test "$py" = "$toml" && test "$py" = "$cpp"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then test "$GITHUB_REF_NAME" = "v$py"; fi
+          echo "version=$py" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, os: ubuntu-22.04, cmake: "-DCMAKE_EXE_LINKER_FLAGS=-static" }
+          - { target: linux-arm64, os: ubuntu-22.04-arm, cmake: "-DCMAKE_EXE_LINKER_FLAGS=-static" }
+          - { target: macos-arm64, os: macos-15, cmake: "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0" }
+          - { target: macos-x86_64, os: macos-15-intel, cmake: "-DCMAKE_OSX_DEPLOYMENT_TARGET=11.0" }
+          - { target: windows-x64, os: windows-2022, cmake: "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" }
+          - { target: windows-arm64, os: windows-11-arm, cmake: "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" }
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.target }}
+    env:
+      NAME: amidisk-${{ needs.version.outputs.version }}-${{ matrix.target }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install archive tools used by the tests
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq p7zip-full lhasa
+          else
+            command -v 7z >/dev/null || brew install p7zip
+            brew install lha
+          fi
+
+      - name: Build
+        shell: bash
+        run: |
+          cmake -S amidisk_cpp -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake }}
+          cmake --build build --config Release --parallel 4
+
+      - name: C++ unit tests
+        shell: bash
+        working-directory: amidisk_cpp
+        run: |
+          tests=$(find ../build/bin -name 'amidisk_tests*' -type f | head -1)
+          "$tests" --gtest_brief=1
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p "dist/$NAME"
+          exe=$(find build/bin -type f \( -name amidisk -o -name amidisk.exe \) | head -1)
+          cp "$exe" LICENSE README.md "dist/$NAME/"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip "$NAME.zip" "$NAME" >/dev/null
+          else
+            strip "$NAME/amidisk"
+            if [ "$RUNNER_OS" = macOS ]; then codesign --force --sign - "$NAME/amidisk"; fi
+            tar czf "$NAME.tar.gz" "$NAME"
+          fi
+
+      # Everything below runs the binary as a user gets it: unpacked from the archive.
+      - name: Test the packaged binary
+        shell: bash
+        run: |
+          mkdir unpacked && cd unpacked
+          if [ "$RUNNER_OS" = Windows ]; then 7z x "../dist/$NAME.zip" >/dev/null
+          else tar xzf "../dist/$NAME.tar.gz"; fi
+          bin="$PWD/$NAME/amidisk"
+          if [ "$RUNNER_OS" = Windows ]; then bin="$(cygpath -w "$bin.exe")"; fi
+          test "$("$bin" --version | tr -d '\r')" = "amidisk ${{ needs.version.outputs.version }}"
+          if [ "$RUNNER_OS" = Linux ]; then file "$bin" | grep -q "statically linked"; fi
+          if [ "$RUNNER_OS" = macOS ]; then otool -L "$bin"; codesign --verify "$bin"; fi
+          cd ../amidisk_python
+          AMIDISK_CPP="$bin" python -m unittest tests.test_cli_parity
+
+      - name: Python tests
+        shell: bash
+        working-directory: amidisk_python
+        run: python -m unittest discover -s tests
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  python-package:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install -q build
+          python -m build --outdir dist amidisk_python
+      - name: Test the installed wheel
+        run: |
+          python -m venv venv
+          venv/bin/pip install -q dist/*.whl
+          cd "$RUNNER_TEMP"
+          test "$("$GITHUB_WORKSPACE/venv/bin/amidisk" --version)" = "amidisk ${{ needs.version.outputs.version }}"
+          "$GITHUB_WORKSPACE/venv/bin/amidisk" create t.hdf --size 4M --format Work
+          "$GITHUB_WORKSPACE/venv/bin/amidisk" check t.hdf
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, binaries, python-package]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" \
+              --title "amidisk ${{ needs.version.outputs.version }}" --generate-notes --verify-tag

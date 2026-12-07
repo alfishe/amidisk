@@ -1473,6 +1473,9 @@ def main(argv=None):
         prog="amidisk",
         description="Read/write Amiga HDF/VHD/ADF disk images (RDB + OFS/FFS).",
     )
+    from . import __version__
+
+    ap.add_argument("--version", action="version", version="amidisk " + __version__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("info", help="show image, RDB and volume overview")

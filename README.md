@@ -157,6 +157,22 @@ I/O-bound on the device, not CPU-bound on the interpreter.
 | Reading existing images (inspection, extraction) | **Either** (both saturate I/O on large files) |
 | `.tar.bz2` / `.tar.xz` imports | **Python** |
 
+## Releases
+
+Prebuilt `amidisk` binaries for Linux (x86_64, arm64; statically linked),
+macOS 11+ (arm64, x86_64) and Windows (x64, arm64), plus the Python wheel and
+source package, are attached to each
+[release](https://github.com/alfishe/amidisk/releases). The archives contain
+only the tool: for commands that embed file system drivers, point
+`AMIDISK_DRIVERS` at a directory with a `manifest.json` like `data/drivers`.
+
+On macOS a downloaded binary is not notarized; remove the quarantine mark with
+`xattr -d com.apple.quarantine amidisk`.
+
+To publish a release, set the version in `amidisk_cpp/CMakeLists.txt`,
+`amidisk_python/pyproject.toml` and `amidisk/__init__.py`, then push the tag
+`v<version>`. The `release` workflow builds, tests and publishes it.
+
 ## Building
 
 ### Python

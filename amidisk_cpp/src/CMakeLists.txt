@@ -34,6 +34,7 @@ target_include_directories(libamidisk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(libamidisk PUBLIC CLI11::CLI11 nlohmann_json::nlohmann_json)
 
 add_executable(amidisk main.cpp)
+target_compile_definitions(amidisk PRIVATE AMIDISK_VERSION="${PROJECT_VERSION}")
 if(MSVC)
   target_sources(amidisk PRIVATE utf8.manifest)
 endif()

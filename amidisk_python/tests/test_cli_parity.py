@@ -475,6 +475,9 @@ class Disks(CliParity):
             "check|plain.hdf",
         ]], ["plain.hdf"])
 
+    def test_version(self):
+        self.compare([["--version"]], [])
+
     def test_lha(self):
         self.external("driver.lha", ["lha", "7z", "7za"])
 

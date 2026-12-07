@@ -24,6 +24,7 @@ int run(int argc, char** argv) {
     CLI::App app{"amidisk - Amiga hard disk image tool: RDB partitions, FFS/OFS, PFS3, SFS and "
                  "NGFS volumes"};
     app.require_subcommand(1);
+    app.set_version_flag("--version", "amidisk " AMIDISK_VERSION);
     std::function<int()> action;
 
     std::string image, volume, src, dst, path, dest, label, dostype, name, out, driver, bootcode;
