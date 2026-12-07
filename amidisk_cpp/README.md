@@ -141,3 +141,7 @@ cmake --build build-fuzz --target fuzz_fs fuzz_image fuzz_input
 python3 fuzz/make_seeds.py corpus
 mkdir -p found && build-fuzz/bin/fuzz_fs found corpus/fs
 ```
+
+## License
+
+amidisk is licensed under the [GNU General Public License v3.0](../LICENSE).

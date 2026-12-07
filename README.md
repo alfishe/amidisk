@@ -444,3 +444,7 @@ AMIDISK_CPP=../amidisk_cpp/build/bin/amidisk python3 -m unittest tests.test_cli_
 
 Write tests only ever run on temporary copies. The images in `data/`
 are never modified by the test suite or by read-only CLI commands.
+
+## License
+
+amidisk is licensed under the [GNU General Public License v3.0](LICENSE).

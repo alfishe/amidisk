@@ -94,3 +94,7 @@ tests skip unless the `HST_IMAGER` environment variable points at the binary.
 
 Write tests only ever run on temporary copies. The images in `../../data/`
 are never modified by the test suite or by read-only CLI commands.
+
+## License
+
+amidisk is licensed under the [GNU General Public License v3.0](LICENSE).
