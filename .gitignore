@@ -180,3 +180,4 @@ $RECYCLE.BIN/
 
 # Host test data
 data/host/
+*_include.cmake

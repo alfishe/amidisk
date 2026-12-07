@@ -17,7 +17,12 @@ add_executable(amidisk_tests
     test_pfs3_read.cpp
     test_pfs3_write.cpp
     test_sfs_read.cpp test_sfs_write.cpp
-    test_sfs_ngfs.cpp
+    test_engine_common.cpp
+    test_sfs0.cpp
+    test_sfs2.cpp
+    test_ngfs.cpp
+    test_ffs_regressions.cpp
+    test_threads.cpp
     test_rdb_rescue.cpp
     test_util.cpp
     test_parity_regressions.cpp
