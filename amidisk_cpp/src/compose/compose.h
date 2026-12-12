@@ -129,6 +129,15 @@ private:
 std::unique_ptr<Node> build_union(const PartitionSpec& part, const NameRules& rules,
                                   UnionReport& report, Sources* sources = nullptr);
 
+// Soft links through the engines that store them (NGFS, SFS); false when
+// the target file system has none in amidisk.
+bool make_softlink(Volume& vol, const std::string& path, const std::string& target);
+std::optional<std::string> read_softlink(Volume& vol, const std::string& path);
+
+// A host symlink's target in AmigaDOS form: "../" -> "/", "./" dropped;
+// nullopt for an absolute target (no Amiga meaning).
+std::optional<std::string> amiga_link_target(const std::string& host_target);
+
 // Children in build order: byte-wise by Amiga name.
 std::vector<const Node*> ordered_children(const Node& dir);
 

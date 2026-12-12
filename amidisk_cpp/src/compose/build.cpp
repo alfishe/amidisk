@@ -49,9 +49,9 @@ std::string join(const std::string& dir, const std::string& name) {
 // Directories breadth-first, then files, each level byte-wise by name: the
 // same inputs give the same block allocation.
 void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildOptions& o,
-          Sources& sources) {
+          Sources& sources, UnionReport& report) {
     std::deque<std::pair<const Node*, std::string>> dirs{{&root, ""}};
-    std::vector<std::pair<const Node*, std::string>> files;
+    std::vector<std::pair<const Node*, std::string>> files, links;
     while (!dirs.empty()) {
         auto [d, path] = dirs.front();
         dirs.pop_front();
@@ -60,6 +60,8 @@ void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildO
             if (c->is_dir) {
                 vol.mkdir(p);
                 dirs.emplace_back(c, p);
+            } else if (!c->softlink.empty()) {
+                links.emplace_back(c, p);
             } else {
                 files.emplace_back(c, p);
             }
@@ -91,6 +93,18 @@ void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildO
             o.log(part.name + ": " + std::to_string(done) + "/" + std::to_string(files.size()) +
                   " files");
     }
+    for (const auto& [n, p] : links) {
+        bool made = false;
+        try {
+            made = make_softlink(vol, p, n->softlink);
+        } catch (const std::exception& e) {
+            throw ComposeError(part.name + ":" + amiga_to_utf8(p) + ": " + e.what());
+        }
+        if (!made)
+            report.lines.push_back("skip " + part.name + ":" + amiga_to_utf8(p) +
+                                   ": a soft link, which " + vol.dos_type_str() +
+                                   " cannot store here");
+    }
 }
 
 void fill_partition(Volume& vol, const PartitionSpec& part, BuildResult& result,
@@ -104,7 +118,7 @@ void fill_partition(Volume& vol, const PartitionSpec& part, BuildResult& result,
     auto root = build_union(part, rules, report, &sources);
     {
         BulkGuard bulk(vol.blkdev_ref());
-        fill(vol, *root, part, o, sources);
+        fill(vol, *root, part, o, sources, report);
     }
     vol.open();     // reread what the bulk cache wrote
     if (o.check) {

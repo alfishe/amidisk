@@ -6,6 +6,8 @@
 #include "commands.h"
 #include "fs/volume.h"
 #include "image.h"
+#include "fs/ngfs.h"
+#include "fs/sfs.h"
 #include "blkdev/blkdev.h"
 
 #include <algorithm>
@@ -58,6 +60,49 @@ std::vector<const Node*> ordered_children(const Node& dir) {
     for (const auto& [k, c] : dir.children) v.push_back(c.get());
     std::sort(v.begin(), v.end(), [](const Node* a, const Node* b) { return a->name < b->name; });
     return v;
+}
+
+// ---- links -----------------------------------------------------------------
+
+bool make_softlink(Volume& vol, const std::string& path, const std::string& target) {
+    if (auto* n = dynamic_cast<NGFSVolume*>(&vol)) {
+        n->make_softlink(path, target);
+        return true;
+    }
+    if (auto* f = dynamic_cast<SFSVolume*>(&vol)) {
+        f->make_softlink(path, target);
+        return true;
+    }
+    return false;
+}
+
+std::optional<std::string> read_softlink(Volume& vol, const std::string& path) {
+    try {
+        if (auto* n = dynamic_cast<NGFSVolume*>(&vol)) return n->read_softlink(path);
+        if (auto* f = dynamic_cast<SFSVolume*>(&vol)) return f->read_softlink(path);
+    } catch (const std::exception&) {
+        // a hard link, or no link at all
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> amiga_link_target(const std::string& host) {
+    if (host.empty() || host[0] == '/' || (host.size() > 1 && host[1] == ':')) return std::nullopt;
+    std::string t, rest = host;
+    for (;;) {
+        if (rest.rfind("../", 0) == 0) {
+            t += '/';
+            rest.erase(0, 3);
+        } else if (rest.rfind("./", 0) == 0) {
+            rest.erase(0, 2);
+        } else if (rest == "..") {
+            t += '/';
+            rest.clear();
+        } else {
+            break;
+        }
+    }
+    return t + utf8_to_amiga(rest);
 }
 
 // ---- glob ------------------------------------------------------------------
@@ -268,6 +313,25 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
         }
         seen[key] = name;
 
+        if (e.is_symlink(ec)) {
+            const auto target = amiga_link_target(from_path(stdfs::read_symlink(e.path(), ec)));
+            if (target) {
+                Node* old = into.child(ctx.rules, name);
+                if (old) {
+                    ctx.note(std::string(old->is_dir ? "replace " : "shadow ") + shown +
+                             " (a link of layer " + l.name + ")");
+                    into.children.erase(key);
+                }
+                auto n = std::make_unique<Node>();
+                n->name = name;
+                n->layer = ctx.layer;
+                n->softlink = *target;
+                n->mtime = meta.mtime ? *meta.mtime : ctx.host_time(host_mtime(e.path()));
+                into.children[key] = std::move(n);
+                continue;
+            }
+            ctx.note("follow " + shown + ": a link to an absolute host path is copied");
+        }
         const bool is_dir = e.is_directory(ec);
         if (!is_dir && !e.is_regular_file(ec)) {
             ctx.note("skip " + shown + ": not a file or folder");
@@ -333,9 +397,13 @@ void overlay_image(Volume& vol, const std::string& src, Node& into, const std::s
         const std::string src_path = src.empty() ? name : src + "/" + name;
         const std::string shown = ctx.part.name + ":" + amiga_to_utf8(rel.empty() ? name : rel + "/" + name);
         if (src.empty() && e.is_dir() && (name == ".recycled" || name == ".restored")) continue;
+        std::optional<std::string> link;
         if (e.is_link()) {
-            ctx.note("skip " + shown + ": a link (layer " + l.name + ")");
-            continue;
+            link = read_softlink(vol, src_path);
+            if (!link) {
+                ctx.note("skip " + shown + ": a hard link (layer " + l.name + ")");
+                continue;
+            }
         }
         if (name.size() > ctx.rules.max_len) {
             ctx.note("skip " + shown + ": longer than " + std::to_string(ctx.rules.max_len) + " bytes");
@@ -350,6 +418,20 @@ void overlay_image(Volume& vol, const std::string& src, Node& into, const std::s
         const std::string child_rel = rel.empty() ? name : rel + "/" + name;
         if (!included(l, child_rel, e.is_dir(), ctx.rules)) continue;
         Node* old = into.child(ctx.rules, name);
+        if (link) {
+            if (old) {
+                ctx.note(std::string(old->is_dir ? "replace " : "shadow ") + shown +
+                         " (a link of layer " + l.name + ")");
+                into.children.erase(key);
+            }
+            auto n = std::make_unique<Node>();
+            n->name = name;
+            n->layer = ctx.layer;
+            n->softlink = *link;
+            n->mtime = ctx.staged_time(e.mtime_unix);
+            into.children[key] = std::move(n);
+            continue;
+        }
         if (e.is_dir()) {
             if (old && !old->is_dir) {
                 ctx.note("replace " + shown + " (a file of layer " + ctx.lname(old->layer) +

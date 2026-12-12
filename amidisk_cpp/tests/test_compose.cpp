@@ -704,3 +704,52 @@ TEST(ComposeTime, LocalWallClockByDefaultAsAmidiskPut) {
     EXPECT_THROW(parse_descriptor(R"({"timezone":"mars","disk":{"size":"8M"},"partitions":[{}]})", "/"),
                  ComposeError);
 }
+
+// ---- soft links (phase C2, step 4) -------------------------------------------
+
+TEST(ComposeLinks, HostTargetsInAmigaDosForm) {
+    EXPECT_EQ(*amiga_link_target("x"), "x");
+    EXPECT_EQ(*amiga_link_target("../x"), "/x");
+    EXPECT_EQ(*amiga_link_target("../../lib/y"), "//lib/y");
+    EXPECT_EQ(*amiga_link_target("./z"), "z");
+    EXPECT_FALSE(amiga_link_target("/etc/passwd"));
+}
+
+#ifndef _WIN32
+class ComposeLinkTarget : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(ComposeLinkTarget, HostSymlinksBecomeSoftLinks) {
+    const std::string dt = GetParam();
+    const auto base = scratch(std::string("links_") + (dt[0] == 'N' ? "ngfs" : dt[0] == 'S' ? "sfs" : "ffs"));
+    put(base / "l/C/Real", "real");
+    stdfs::create_symlink("Real", base / "l/C/Alias");
+    stdfs::create_directories(base / "l/S");
+    stdfs::create_symlink("../C/Real", base / "l/S/Up");
+    const DiskSpec spec = parse_descriptor(std::string(R"({"disk":{"size":"64M"},"timezone":"utc",
+        "partitions":[{"dostype":")") + dt + R"(","layers":[{"source":{"folder":"l"}}]}]})",
+                                           from_path(base));
+    const BuildResult r = build_image(spec, from_path(base / "k.hdf"));
+    auto img = DiskImage::open(from_path(base / "k.hdf"), true);
+    Volume* v = img->get_volume("DH0")->mount();
+    if (dt[0] == 'D') {
+        size_t skipped = 0;
+        for (const auto& l : r.reports[0].lines) skipped += l.find("a soft link") != std::string::npos;
+        EXPECT_EQ(skipped, 2u);
+        return;
+    }
+    EXPECT_EQ(read_softlink(*v, "C/Alias").value_or("?"), "Real");
+    EXPECT_EQ(read_softlink(*v, "S/Up").value_or("?"), "/C/Real");
+    // and an image layer carries them on into another volume
+    const DiskSpec spec2 = parse_descriptor(R"({"disk":{"size":"64M"},"partitions":[{"dostype":"SFS\\2",
+        "layers":[{"source":{"image":"k.hdf"}}]}]})", from_path(base));
+    build_image(spec2, from_path(base / "k2.hdf"));
+    auto img2 = DiskImage::open(from_path(base / "k2.hdf"), true);
+    Volume* v2 = img2->get_volume("DH0")->mount();
+    EXPECT_EQ(read_softlink(*v2, "C/Alias").value_or("?"), "Real");
+    EXPECT_EQ(read_softlink(*v2, "S/Up").value_or("?"), "/C/Real");
+}
+
+INSTANTIATE_TEST_SUITE_P(Targets, ComposeLinkTarget,
+                         ::testing::Values("NGF\\\\0", "SFS\\\\2", "DOS\\\\3"),
+                         [](const auto& info) { return std::string(info.param).substr(0, 3); });
+#endif
