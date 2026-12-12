@@ -177,9 +177,14 @@ void fill_partition(Volume& vol, const PartitionSpec& part, BuildResult& result,
     Sources sources;
     auto root = build_union(part, rules, report, &sources);
     {
-        BulkGuard bulk(vol.blkdev_ref());
+        // a new image (cache builds go to a temporary name): one flush at the
+        // end, not one per file (NGFS flushes at every commit)
+        BulkGuard bulk(vol.blkdev_ref(), true);
+        vol.set_batch(true);
         fill(vol, *root, part, o, sources, report);
+        vol.set_batch(false);
     }
+    vol.blkdev_ref()->flush();
     vol.open();     // reread what the bulk cache wrote
     if (!part.bootblock.empty()) write_bootblock(vol, part);
     if (o.check) {

@@ -8,10 +8,12 @@ namespace amidisk {
 //  BulkWriteCache
 // ---------------------------------------------------------------------------
 
-BulkWriteCache::BulkWriteCache(std::shared_ptr<BlockDevice> base, uint64_t flush_threshold)
+BulkWriteCache::BulkWriteCache(std::shared_ptr<BlockDevice> base, uint64_t flush_threshold,
+                               bool defer_flush)
     : base_(std::move(base))
     , block_bytes_(base_->sector_size())
     , flush_threshold_(flush_threshold)
+    , defer_flush_(defer_flush)
 {
 }
 
@@ -198,6 +200,7 @@ void BulkWriteCache::flush_cache() {
 }
 
 void BulkWriteCache::flush() {
+    if (defer_flush_) return;
     flush_cache();
     base_->flush();
 }
@@ -211,11 +214,11 @@ void BulkWriteCache::close() {
 //  BulkGuard
 // ---------------------------------------------------------------------------
 
-BulkGuard::BulkGuard(std::shared_ptr<BlockDevice>& target)
+BulkGuard::BulkGuard(std::shared_ptr<BlockDevice>& target, bool defer_flush)
     : target_(target)
     , original_(target)
 {
-    target_ = std::make_shared<BulkWriteCache>(original_);
+    target_ = std::make_shared<BulkWriteCache>(original_, 512ULL << 20, defer_flush);
 }
 
 BulkGuard::~BulkGuard() {

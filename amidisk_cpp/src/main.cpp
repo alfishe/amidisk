@@ -274,7 +274,7 @@ int run(int argc, char** argv) {
     sync_cmd->callback([&] { action = [&] { return cmd_sync(src, dst, sync); }; });
 
     auto compose = command("compose", "build a disk image from layers of host folders "
-                                      "(descriptor *.amicompose.json)");
+                                      "(descriptor *.amicompose.json or .yaml)");
     compose->require_subcommand(1);
     std::string descriptor;
     bool no_check = false;

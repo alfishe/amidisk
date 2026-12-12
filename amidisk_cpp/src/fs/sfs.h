@@ -207,7 +207,8 @@ private:
 
     // bitmap and admin space
     uint32_t bitmap_count() const;
-    void free_runs(uint32_t start, const std::function<bool(uint32_t, uint32_t)>& visit);
+    void free_runs(uint32_t start, const uint64_t& enough,
+                   const std::function<bool(uint32_t, uint32_t)>& visit);
     void mark(uint32_t start, uint32_t count, bool free);
     std::vector<Run> alloc_data(uint64_t count);
     std::vector<uint32_t> admin_containers();

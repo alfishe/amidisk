@@ -131,6 +131,11 @@ public:
         (void)mtime_unix;
         return false;
     }
+    // Batch of writes into a new volume (amidisk compose): the engine may put
+    // off derived structures it otherwise rebuilds per operation (the FFS
+    // dircache) and settle them all when the batch ends.  The result is a
+    // valid volume either way; the block layout may differ.
+    virtual void set_batch(bool on) { (void)on; }
     virtual void makedirs(const std::string& path) = 0;
     virtual void delete_path(const std::string& path, bool recursive = false) = 0;
     virtual void rename(const std::string& old_path, const std::string& new_path) = 0;

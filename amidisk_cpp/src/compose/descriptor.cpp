@@ -1,4 +1,5 @@
 #include "compose/compose.h"
+#include "compose/yaml.h"
 #include "compose/hostpath.h"
 
 #include "cli_util.h"
@@ -159,12 +160,17 @@ LayerSpec parse_layer(const json& j, const std::string& where, const std::string
 
 }  // namespace
 
-DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_dir) {
+DiskSpec parse_descriptor(const std::string& text, const std::string& base_dir, bool yaml) {
     json j;
-    try {
-        j = json::parse(json_text);
-    } catch (const json::parse_error& e) {
-        throw ComposeError(std::string("descriptor: ") + e.what());
+    if (yaml) {
+        j = parse_yaml(text);
+        if (!j.is_object()) throw ComposeError("descriptor: a mapping is expected at the top");
+    } else {
+        try {
+            j = json::parse(text);
+        } catch (const json::parse_error& e) {
+            throw ComposeError(std::string("descriptor: ") + e.what());
+        }
     }
     only_keys(j, {"version", "disk", "fixed_time", "timezone", "partitions", "writes"}, "descriptor");
     const std::string tz = str(j, "timezone", "descriptor", "local");
@@ -265,13 +271,19 @@ DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_
     return d;
 }
 
+bool is_yaml_descriptor(const std::string& path) {
+    std::string ext = from_path(to_path(path).extension());
+    for (auto& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return ext == ".yaml" || ext == ".yml";
+}
+
 DiskSpec load_descriptor(const std::string& path) {
     std::ifstream in(to_path(path), std::ios::binary);
     if (!in) throw ComposeError("cannot read " + path);
     std::stringstream ss;
     ss << in.rdbuf();
     const stdfs::path p = stdfs::absolute(to_path(path)).lexically_normal();
-    DiskSpec d = parse_descriptor(ss.str(), from_path(p.parent_path()));
+    DiskSpec d = parse_descriptor(ss.str(), from_path(p.parent_path()), is_yaml_descriptor(path));
     d.descriptor_path = from_path(p);
     return d;
 }

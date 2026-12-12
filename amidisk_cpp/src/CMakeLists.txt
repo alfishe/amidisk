@@ -39,6 +39,7 @@ target_link_libraries(libamidisk PUBLIC nlohmann_json::nlohmann_json)
 # Layered volumes (doc/layered-volumes-design.md)
 add_library(libamicompose STATIC
     compose/descriptor.cpp
+    compose/yaml.cpp
     compose/union.cpp
     compose/build.cpp
     compose/sidecar.cpp

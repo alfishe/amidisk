@@ -840,8 +840,13 @@ uint32_t SFSVolume::bitmap_count() const {
 }
 
 // Visit maximal runs of free blocks starting with the bitmap block that holds
-// `start`, wrapping around once; stops when `visit` returns false.
-void SFSVolume::free_runs(uint32_t start, const std::function<bool(uint32_t, uint32_t)>& visit) {
+// `start`, wrapping around once; stops when `visit` returns false.  A run is
+// handed over as soon as it holds `enough` blocks (read at every step: the
+// visitor may lower it), and `visit` must then stop: the callers take the first
+// `enough` blocks of a run, so they choose exactly what a full scan would.
+// Without this a nearly empty volume rescans its whole free tail per file.
+void SFSVolume::free_runs(uint32_t start, const uint64_t& enough,
+                          const std::function<bool(uint32_t, uint32_t)>& visit) {
     const uint32_t bits_per = (bs_ - 12) * 8;
     const uint32_t nb = bitmap_count();
     const uint32_t first = std::min(start / bits_per, nb - 1);
@@ -859,6 +864,10 @@ void SFSVolume::free_runs(uint32_t start, const std::function<bool(uint32_t, uin
         uint32_t bit = 0;
         bool any = false;
         while (bit < bits_per) {
+            if (run_len >= enough) {
+                if (emit()) throw SFSError("free_runs: the visitor went on past enough blocks");
+                return;
+            }
             const size_t byte = 12 + bit / 8;
             if (!(bit % 8) && (*raw)[byte] == 0) {
                 bit += 8;
@@ -870,6 +879,12 @@ void SFSVolume::free_runs(uint32_t start, const std::function<bool(uint32_t, uin
             }
             const uint64_t a = base + bit;
             if (run_len && run_start + run_len == a) {
+                if (!(bit % 8) && (*raw)[byte] == 0xFF && bit + 8 <= bits_per) {   // 8 free at once
+                    run_len += 8;
+                    bit += 8;
+                    any = true;
+                    continue;
+                }
                 ++run_len;
             } else {
                 if (run_len && !emit()) return;
@@ -914,7 +929,7 @@ std::vector<SFSVolume::Run> SFSVolume::alloc_data(uint64_t count) {
                        std::to_string(freeblocks_) + " free");
     std::vector<Run> runs;
     uint64_t left = count;
-    free_runs(rover_, [&](uint32_t start, uint32_t length) {
+    free_runs(rover_, left, [&](uint32_t start, uint32_t length) {
         const uint32_t n = uint32_t(std::min<uint64_t>(length, left));
         runs.push_back({start, n});
         left -= n;
@@ -961,7 +976,8 @@ uint32_t SFSVolume::alloc_admin() {
         if (!last) throw SFSError("no admin space container");
         uint32_t area = 0;
         bool found = false;
-        free_runs(0, [&](uint32_t start, uint32_t length) {
+        const uint64_t area_blocks = ADMIN_AREA;
+        free_runs(0, area_blocks, [&](uint32_t start, uint32_t length) {
             if (length < ADMIN_AREA) return true;
             area = start;
             found = true;

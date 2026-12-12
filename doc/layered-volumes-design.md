@@ -1,6 +1,6 @@
 # Layered volumes — Amiga disk images composed from host folders
 
-**Status:** design v0.7 (2026-12-12). C1–C6 done (`amidisk compose plan|ls|build|image|session|flatten|writeback`, `amicompose.h`).
+**Status:** design v0.8 (2026-12-12). C1–C7 done (`amidisk compose plan|ls|build|image|session|flatten|writeback`, `amicompose.h`, JSON and YAML descriptors).
 
 **One line:** describe an Amiga disk (floppy, or an RDB hard disk with any number of
 partitions) as stacks of layers — host folders, existing images and archives — and get a
@@ -45,7 +45,8 @@ from day one, with the same on-disk results as `amidisk put`.
 - **NG2** No live host sync: changes in a source folder take effect at the next build
   (`rebuild` or automatically on the next open, by the content key).
 - **NG3** JXFS, FAT/CrossDOS (`MSD\0`, fat95), CDFS/ISO 9660 targets: not in amidisk; FAT may
-  come later as its own writer.
+  come later as its own writer (C7 left it out: amidisk has no FAT engine, and a FAT target
+  would be a new writer with its own tests, not compose work).
 - **NG4** No merging of two file systems at block level (two partitions are two layer stacks).
 - **NG5** No GPT/MBR targets other than the MBR-wrapped RDB amidisk already reads.
 
@@ -55,7 +56,7 @@ from day one, with the same on-disk results as `amidisk put`.
 
 | Term | Meaning |
 |------|---------|
-| **Descriptor** | A JSON file (`*.amicompose.json`; YAML later) that describes the disk: geometry, partitions, and per partition a layer stack and write policy. |
+| **Descriptor** | A JSON or YAML file (`*.amicompose.json`, `*.amicompose.yaml`) that describes the disk: geometry, partitions, and per partition a layer stack and write policy. |
 | **Layer** | A source of files: `folder`, `image` (a partition of an HDF/ADF/VHD, or an ADF), `archive` (LHA, ZIP, TAR, 7z, RAR — amidisk's readers). Bottom first. |
 | **Merged tree** | The union of a partition's layers after whiteouts, opaque directories, include/exclude and mount points: the files the built volume will hold, with metadata. |
 | **Build** | Format the partition with its file system and write the merged tree through the engine (bulk mode); the result is the **base image**, immutable once built. |
@@ -286,6 +287,52 @@ Implemented keys (C1/C2): top level `version`, `disk` {`kind`, `size`, `heads`, 
 (`ffs-intl`, `pfs3`, `sfs`, `sfs2`, `ngfs`) or `DOS\3`-style strings or hex. Paths are relative
 to the descriptor; `~` is the home folder. Unknown keys are errors.
 
+### 5.1 YAML descriptors
+
+A `*.yaml` / `*.yml` descriptor holds the same keys; it is read into the same JSON value, so a
+YAML descriptor and its JSON twin have the same content key and share a cached image:
+
+```yaml
+version: 1
+disk: {kind: rdb, size: 4G}
+writes: {session: writeback}
+partitions:
+  - name: DH0
+    label: Workbench
+    dostype: NGF\0              # plain text: a backslash is literal outside double quotes
+    block_size: 1024
+    bootable: true
+    size: 1G
+    layers:
+      - source: {folder: layers/os41fe}
+      - source: {image: base.hdf, partition: DH0}
+        include: [C, S, "Devs/#?"]   # '?' inside [ ] needs quotes
+        mount: "Work:"               # so does a trailing ':'
+      - source: {folder: layers/user}
+        writable: true
+```
+
+The reader (`compose/yaml.{h,cpp}`) is amidisk's own, with no dependency (quaesar-ng embeds the
+library): a strict subset of YAML 1.2 — block mappings and sequences (compact `- key: value`
+items, sequences at the key's indentation), flow collections that may span lines, plain,
+single- and double-quoted scalars, comments, one document with optional `---`/`...`; scalars
+by the core schema. What it accepts, YAML parsers read the same way; everything else is an
+error with line and column, never a second reading:
+
+- not in the subset: anchors, aliases, tags, directives, block scalars (`|`, `>`), complex keys
+  (`?`), multi-line plain or quoted scalars, several documents, tabs outside quotes and
+  comments, duplicate keys, keys that are not strings (`1:`, `~:`);
+- read differently by YAML 1.1 parsers (PyYAML) or refused by yaml-cpp, so refused here:
+  `yes`/`no`/`on`/`off`/`y`/`n` in any case, `0755`, `0o17`, `1_000`, `1:30`, `-0x1F`,
+  `1e3`, `-.5`, `<<`; inside `[ ]`/`{ }` plain scalars with `?` or starting with `:`, a plain
+  key with its value glued to the `:`, a line starting with `,`.
+
+Checked outside the unit tests against yaml-cpp 0.9 (1.2) and PyYAML 6 (1.1) on 2.7 million
+mutated documents (seeds: descriptors and the subset's corner cases): of the 892 691 accepted,
+none read differently in either, and none was refused by them except PyYAML on 154 impossible dates
+(`2024-0-01T…`, a timestamp to 1.1; the descriptor refuses such a `fixed_time` too). YAML 1.1
+timestamps stay strings here, as in 1.2.
+
 ---
 
 ## 6. Module layout and API
@@ -333,7 +380,41 @@ emulator-facing and C++ only; a Python port can follow if needed.
 - **C ABI**: open/read/write/close from a C test.
 - **Acceptance (outside the unit tests)**: x5000-emu boots AmigaOS 4.1 FE from a composed SFS\2
   disk (OS folder + gfx/kernel overlay + test layer); quaesar-ng boots a composed OS 3.x FFS disk.
-- **Performance**: build time of the OS 4.1 FE tree (~20 000 files) per file system, tracked.
+- **Performance**: build time of the OS 4.1 FE tree (~20 000 files) per file system, tracked
+  (§7.1).
+
+### 7.1 Build times
+
+The AmigaOS 4.1 FE tree (25 815 files, 1 341 folders, 603 MB) into a 1 GB partition of a
+1.1 GB RDB image, `amidisk compose build`, Release build, Apple M-series, warm host cache
+(seconds; "check" includes the engine's `check()` after the build):
+
+| Target | before C7 | C7 | C7 + check |
+|--------|----------:|---:|-----------:|
+| DOS\0–DOS\3, DOS\6, DOS\7 | 2.4–3.2 | 2.6–4.9 | 2.7–4.0 |
+| DOS\4 | 63.0 | 3.2 | 3.8 |
+| DOS\5 | 73.0 | 2.7 | 2.9 |
+| PFS\3, PDS\3 | 5.9–6.0 | 6.3–6.5 | 6.1 |
+| SFS\0 | 55.0 | 2.9 | 2.9 |
+| SFS\2 | 55.4 | 2.9 | 2.9 |
+| NGF\0 | 11.2 | 3.2 | 3.4 |
+
+What C7 changed (all three are quadratic or per-file costs that only show on a big tree):
+
+- **SFS**: the allocator's `free_runs` collected each free run to its end before handing it
+  over; on a nearly empty volume that is the whole free tail, bit by bit, for every file. Runs
+  now go to the caller as soon as they hold what it needs, and free bytes are skipped 8 bits at
+  a time. The allocator chooses the same blocks: the images of the eight targets measured
+  before and after are byte-identical.
+- **NGFS**: every commit flushed the bulk cache and fsync'ed the image. A compose build writes a
+  new image under a temporary name, so its bulk cache defers flushes (`BulkGuard(..., true)`)
+  and the partition is flushed once at the end. Byte-identical images.
+- **FFS with dircache** (DOS\4/5): the directory's cache was rebuilt from all its entries after
+  every file, O(n²) in a folder's size. `Volume::set_batch` (used by compose only) lets the
+  engine rebuild each touched folder's cache once, in block order, when the batch ends. Block
+  layout differs from before; on the OS tree every cache record of all 1 342 folders matches its
+  header (size, bits, owner, date, type, name, comment), and the trees are the same as before.
+  `amidisk put` keeps rebuilding per file.
 
 ---
 
@@ -347,7 +428,7 @@ emulator-facing and C++ only; a Python port can follow if needed.
 | C4 | session strategies `discard`/`delta`/`flat` | done: disk-level `writes`, `ComposedSession`, delta file bound to the base key, flatten, C interface and CLI; x5000-emu: a delta (qcow2) kept across boots, refused on another base; flat written after exit and passing `amidisk check` |
 | C5 | change attributor + write-back + journal | done: on all 15 targets a session (create, modify, copy-up, delete own/lower/both, mkdir, bits+comment) written back and rebuilt equals the session (kinds, bits, comments, dates, data); a second write-back finds nothing; local time zone; on_delete modes; skips; a stale base refused |
 | C6 | quaesar-ng integration (hardfile from a descriptor) | done: quaesar-ng (branch dbg-dev, `-DAMIDISK_DIR=`) adds `amidisk_cpp/src` with `AMIDISK_LIBRARY_ONLY` and its own `nlohmann_json::nlohmann_json`; `hardfile_host.cpp` opens `*.amicompose.json` through `amicompose.h` (sector I/O, a bounce buffer for unaligned requests, `amicompose_finish` at close). An A1200 with Kickstart 3.1.4 booted a disk composed from OS 3.1.4 (an image layer) and a writable folder layer: its Startup-Sequence (from the folder) wrote the Version output to SYS:, and at shutdown write-back put the file into the folder and whited out a deleted Disk.info; the next build holds both. libamidisk no longer links CLI11 (only the executable) |
-| C7 | YAML descriptors, FAT target (optional), performance work | — |
+| C7 | YAML descriptors, FAT target (optional), performance work | done: YAML descriptors (§5.1, own strict YAML 1.2 subset, differential-checked against yaml-cpp and PyYAML; same key as the JSON twin), accepted by quaesar-ng and run-x5000.sh; FAT left out (NG3); the OS 4.1 FE tree builds in 3–7 s on every target (§7.1, from up to 73 s) |
 
 ---
 

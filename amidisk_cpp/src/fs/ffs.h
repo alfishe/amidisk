@@ -154,6 +154,7 @@ public:
     void mkdir(const std::string& path) override;
     void mkdir_with(const std::string& path, const WriteParams& params) override;
     bool set_date(const std::string& path, int64_t mtime_unix) override;
+    void set_batch(bool on) override;
     void makedirs(const std::string& path) override;
     void delete_path(const std::string& path, bool recursive = false) override;
     void rename(const std::string& old_path, const std::string& new_path) override;
@@ -240,6 +241,10 @@ private:
     uint32_t write_dc_blocks(uint64_t dir_blk, const std::vector<std::vector<uint8_t>>& records);
     void set_dircache(uint64_t dir_blk, uint32_t first);
     void update_dircache(uint64_t dir_blk);
+    // set_batch: directories whose dircache waits for the end of the batch
+    // (rebuilding it per file is O(n^2) in a directory's size)
+    bool batch_ = false;
+    std::set<uint64_t> dircache_pending_;
     void touch_dir(uint32_t dir_blk);
     std::vector<uint32_t> entry_blocks(const FFSEntry& entry);
 };

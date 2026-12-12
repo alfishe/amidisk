@@ -1580,8 +1580,23 @@ void FFSVolume::set_dircache(uint64_t dir_blk, uint32_t first) {
     write_buf(dir_blk, buf);
 }
 
+void FFSVolume::set_batch(bool on) {
+    if (!on && batch_) {
+        batch_ = false;
+        for (uint64_t dir : dircache_pending_) update_dircache(dir);   // in block order
+        dircache_pending_.clear();
+        flush_dirty_dirs();
+        bitmap->flush();
+    }
+    batch_ = on;
+}
+
 void FFSVolume::update_dircache(uint64_t dir_blk) {
     if (!dircache) return;
+    if (batch_) {
+        dircache_pending_.insert(dir_blk);
+        return;
+    }
     flush_dirty_dirs();  // the hash table on disk is what gets cached
     for (uint32_t blk : dc_chain(dir_blk)) bitmap->free(blk);
     std::vector<std::vector<uint8_t>> records;
@@ -1786,6 +1801,7 @@ void FFSVolume::delete_tree(const std::string& path, bool recursive, std::unorde
     for (uint32_t b : blocks) {
         bitmap->free(b);
     }
+    dircache_pending_.erase(entry.blk);     // a deleted directory has no cache to settle
     update_dircache(entry.parent);
     flush_dirty_dirs();
     bitmap->flush();

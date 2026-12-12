@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-/* The cached base image of a descriptor (*.amicompose.json), built when its
+/* The cached base image of a descriptor (*.amicompose.json, or .yaml/.yml), built when its
  * inputs changed.  cache_dir NULL or "" = <descriptor folder>/.amicompose-cache.
  * Writes the image path to path_out; 0 on success, -1 on error. */
 int amicompose_image(const char* descriptor, const char* cache_dir, char* path_out,

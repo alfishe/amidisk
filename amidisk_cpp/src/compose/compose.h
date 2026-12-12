@@ -91,9 +91,12 @@ struct DiskSpec {
     } writes;
 };
 
-// Parse a descriptor (JSON text); paths are resolved against base_dir.
-DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_dir);
+// Parse a descriptor (JSON text, or YAML text when `yaml`: the subset in
+// compose/yaml.h); paths are resolved against base_dir.
+DiskSpec parse_descriptor(const std::string& text, const std::string& base_dir, bool yaml = false);
+// *.yaml / *.yml files are YAML, everything else JSON.
 DiskSpec load_descriptor(const std::string& path);
+bool is_yaml_descriptor(const std::string& path);
 
 // ---- names -----------------------------------------------------------------
 

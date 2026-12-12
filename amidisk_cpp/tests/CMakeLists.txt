@@ -27,6 +27,7 @@ add_executable(amidisk_tests
     test_util.cpp
     test_parity_regressions.cpp
     test_compose.cpp
+    test_compose_yaml.cpp
     # test_matrix.cpp
     # test_rescue.cpp
     # test_cli.cpp

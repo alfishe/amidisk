@@ -13,7 +13,11 @@ namespace amidisk {
 /// This is the C++ equivalent of Python's BulkWriteCache.
 class BulkWriteCache : public BlockDevice {
 public:
-    BulkWriteCache(std::shared_ptr<BlockDevice> base, uint64_t flush_threshold = 512ULL << 20);
+    // defer_flush: flush() keeps the writes cached (they still reach the base
+    // at the threshold and at the end); for images built from scratch, where
+    // an engine's per-operation flush (NGFS commits) only costs an fsync each.
+    BulkWriteCache(std::shared_ptr<BlockDevice> base, uint64_t flush_threshold = 512ULL << 20,
+                   bool defer_flush = false);
     ~BulkWriteCache() override;
 
     Geometry geometry() const override;
@@ -47,6 +51,7 @@ private:
 
     uint64_t pending_ = 0;
     uint64_t flush_threshold_;
+    bool defer_flush_;
 
     // PERF: Reusable buffer for flush_cache to avoid repeated allocations
     mutable std::vector<uint8_t> flush_buffer_;
@@ -59,7 +64,7 @@ private:
 /// flushes on destruction, and restores the original device.
 class BulkGuard {
 public:
-    explicit BulkGuard(std::shared_ptr<BlockDevice>& target);
+    explicit BulkGuard(std::shared_ptr<BlockDevice>& target, bool defer_flush = false);
     ~BulkGuard();
 
     BulkGuard(const BulkGuard&) = delete;
