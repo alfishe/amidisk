@@ -84,6 +84,8 @@ public:
     void write_file(const std::string& path, std::span<const uint8_t> data,
                     const WriteParams& params = {}) override;
     void mkdir(const std::string& path) override;
+    void mkdir_with(const std::string& path, const WriteParams& params) override;
+    bool set_date(const std::string& path, int64_t mtime_unix) override;
     void makedirs(const std::string& path) override;
     void delete_path(const std::string& path, bool recursive = false) override;
     void rename(const std::string& old_path, const std::string& new_path) override;

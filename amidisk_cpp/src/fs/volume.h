@@ -118,6 +118,19 @@ public:
     virtual void format(const std::string& name, uint32_t dos_type = 0) = 0;
     virtual void write_file(const std::string& path, std::span<const uint8_t> data, const WriteParams& params = {}) = 0;
     virtual void mkdir(const std::string& path) = 0;
+    // A directory with protection, comment and date (0 = now) set at its
+    // creation; engines that cannot store them ignore params.
+    virtual void mkdir_with(const std::string& path, const WriteParams& params) {
+        (void)params;
+        mkdir(path);
+    }
+    // Set an existing object's date (Unix seconds, Amiga clock as UTC)
+    // without touching anything else; false when the engine cannot.
+    virtual bool set_date(const std::string& path, int64_t mtime_unix) {
+        (void)path;
+        (void)mtime_unix;
+        return false;
+    }
     virtual void makedirs(const std::string& path) = 0;
     virtual void delete_path(const std::string& path, bool recursive = false) = 0;
     virtual void rename(const std::string& old_path, const std::string& new_path) = 0;

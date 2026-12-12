@@ -51,14 +51,19 @@ std::string join(const std::string& dir, const std::string& name) {
 void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildOptions& o,
           Sources& sources, UnionReport& report) {
     std::deque<std::pair<const Node*, std::string>> dirs{{&root, ""}};
-    std::vector<std::pair<const Node*, std::string>> files, links;
+    std::vector<std::pair<const Node*, std::string>> files, links, made_dirs;
     while (!dirs.empty()) {
         auto [d, path] = dirs.front();
         dirs.pop_front();
         for (const Node* c : ordered_children(*d)) {
             const std::string p = join(path, c->name);
             if (c->is_dir) {
-                vol.mkdir(p);
+                WriteParams wp;
+                wp.protect = c->protect;
+                wp.comment = c->comment;
+                wp.mtime = c->mtime;
+                vol.mkdir_with(p, wp);
+                made_dirs.emplace_back(c, p);
                 dirs.emplace_back(c, p);
             } else if (!c->softlink.empty()) {
                 links.emplace_back(c, p);
@@ -104,6 +109,15 @@ void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildO
             report.lines.push_back("skip " + part.name + ":" + amiga_to_utf8(p) +
                                    ": a soft link, which " + vol.dos_type_str() +
                                    " cannot store here");
+    }
+    // Folder dates last, deepest first: every write into a folder dated it
+    // "now", as the handlers do.
+    for (auto it = made_dirs.rbegin(); it != made_dirs.rend(); ++it) {
+        if (it->first->mtime && !vol.set_date(it->second, it->first->mtime)) {
+            report.lines.push_back("note " + part.name + ": " + vol.dos_type_str() +
+                                   " folder dates are not set by this build");
+            break;
+        }
     }
 }
 

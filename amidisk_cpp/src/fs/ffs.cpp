@@ -1479,7 +1479,9 @@ void FFSVolume::set_bulk_mode(bool enabled) {
     }
     bulk_mode_ = enabled;
 }
-void FFSVolume::mkdir(const std::string& path) {
+void FFSVolume::mkdir(const std::string& path) { mkdir_with(path, {}); }
+
+void FFSVolume::mkdir_with(const std::string& path, const WriteParams& params) {
     if (read_only_) throw FSError("device is read-only");
     auto [parent, name] = resolve_parent(path);
     
@@ -1494,7 +1496,8 @@ void FFSVolume::mkdir(const std::string& path) {
     
     uint32_t blk = bitmap->alloc();
 
-    BlockBuf buf = new_header(blk, ST_USERDIR, parent.blk, name);
+    BlockBuf buf = new_header(blk, ST_USERDIR, parent.blk, name, params.protect, params.comment);
+    if (params.mtime != 0) now_stamp(buf, date_loc(blk), params.mtime);
     buf.fix_checksum();
     write_buf(blk, buf);
 
@@ -1506,6 +1509,23 @@ void FFSVolume::mkdir(const std::string& path) {
     }
     flush_dirty_dirs();
     bitmap->flush();
+}
+
+bool FFSVolume::set_date(const std::string& path, int64_t mtime_unix) {
+    if (read_only_) throw FSError("device is read-only");
+    auto [parent, name] = resolve_parent(path);
+    const FFSEntry e = resolve(path);
+    BlockBuf buf = read_buf(e.blk);
+    now_stamp(buf, date_loc(e.blk), mtime_unix);
+    buf.fix_checksum();
+    write_buf(e.blk, buf);
+    if (dircache) {
+        flush_dirty_dirs();
+        update_dircache(parent.blk);    // the cache records carry the date too
+    }
+    flush_dirty_dirs();
+    bitmap->flush();                    // the rebuilt cache took new blocks
+    return true;
 }
 
 int32_t FFSVolume::date_loc(uint32_t blk) const {

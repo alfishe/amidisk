@@ -1465,12 +1465,24 @@ void SFSVolume::write_file(const std::string& path, std::span<const uint8_t> dat
     });
 }
 
-void SFSVolume::mkdir(const std::string& path) {
+void SFSVolume::mkdir(const std::string& path) { mkdir_with(path, {}); }
+
+void SFSVolume::mkdir_with(const std::string& path, const WriteParams& params) {
     operation([&] {
         auto [parent, name] = split_parent(path);
         if (lookup(parent, name)) throw SFSError("already exists: " + path);
-        create(parent, name, OTYPE_DIR, 0, "", uint32_t(now()));
+        create(parent, name, OTYPE_DIR, params.protect, params.comment,
+               uint32_t(params.mtime ? meta::from_unix(params.mtime) : now()));
     });
+}
+
+bool SFSVolume::set_date(const std::string& path, int64_t mtime_unix) {
+    operation([&] {
+        const SFSEntry e = resolve(path);
+        put32(*mod(e.objc_block, OBJC_ID), e.objc_offset + v_.date_off,
+              uint32_t(meta::from_unix(mtime_unix)));
+    });
+    return true;
 }
 
 void SFSVolume::makedirs(const std::string& path) {

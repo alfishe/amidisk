@@ -1157,12 +1157,24 @@ void NGFSVolume::write_file(const std::string& path, std::span<const uint8_t> da
     });
 }
 
-void NGFSVolume::mkdir(const std::string& path) {
+void NGFSVolume::mkdir(const std::string& path) { mkdir_with(path, {}); }
+
+void NGFSVolume::mkdir_with(const std::string& path, const WriteParams& params) {
     operation([&] {
         const auto [dirblk, name] = split_parent(path);
         if (exists(dirblk, name)) throw NGFSError("already exists: " + path);
-        create(dirblk, name, T_DIR, 0, now());
+        const uint64_t blk = create(dirblk, name, T_DIR, params.protect,
+                                    params.mtime ? meta::from_unix(params.mtime) : now());
+        if (!params.comment.empty()) put_comment(blk, params.comment);
     });
+}
+
+bool NGFSVolume::set_date(const std::string& path, int64_t mtime_unix) {
+    operation([&] {
+        const NGFSEntry e = resolve(path);
+        put_stamp(*mod(e.target, NGFS_OBJECT_TYPES), 0x3A, meta::from_unix(mtime_unix));
+    });
+    return true;
 }
 
 void NGFSVolume::makedirs(const std::string& path) {

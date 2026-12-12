@@ -1188,7 +1188,9 @@ std::pair<PFS3Entry, std::string> PFS3Volume::split_parent(const std::string& pa
     return {parent, parts.back()};
 }
 
-void PFS3Volume::mkdir(const std::string& path) {
+void PFS3Volume::mkdir(const std::string& path) { mkdir_with(path, {}); }
+
+void PFS3Volume::mkdir_with(const std::string& path, const WriteParams& params) {
     begin();
     auto [parent, name] = split_parent(path);
     if (locate_entry(parent.anode, name)) throw PFS3Error("already exists: " + path);
@@ -1203,9 +1205,28 @@ void PFS3Volume::mkdir(const std::string& path) {
     save_anode(anodenr, 1, dirblk, 0);
     
     dir_cache_drop(anodenr);
-    auto entry_bytes = build_direntry(ST_USERDIR, anodenr, 0, name);
+    auto entry_bytes = build_direntry(ST_USERDIR, anodenr, 0, name, params.comment, params.protect,
+                                      params.mtime);
     add_entry(parent, entry_bytes);
     commit();
+}
+
+bool PFS3Volume::set_date(const std::string& path, int64_t mtime_unix) {
+    begin();
+    auto [parent, name] = split_parent(path);
+    const auto loc = locate_entry(parent.anode, name);
+    if (!loc) throw PFS3Error("not found: " + path);
+    // direntry: next(1) type(1) anode(4) fsize(4) days(2) mins(2) ticks(2) ...
+    uint32_t days, mins, ticks;
+    stamp_of(mtime_unix, days, mins, ticks);
+    auto raw = read_reserved(loc->bn);
+    write_be16(&raw[loc->off + 10], days & 0xFFFF);
+    write_be16(&raw[loc->off + 12], mins);
+    write_be16(&raw[loc->off + 14], ticks);
+    write_reserved(loc->bn, raw);
+    dir_cache_drop();
+    commit();
+    return true;
 }
 
 void PFS3Volume::makedirs(const std::string& path) {

@@ -495,6 +495,8 @@ TEST_P(ComposeMeta, MetadataSurvivesTheBuild) {
            R"( "date": "2021-05-06T07:08:09Z"}}})";
     std::ofstream(base / "a/_UAEFSDB.___", std::ios::binary)
         << uaefsdb_record("Odd*Name", "odd_name", 0, "");
+    put(base / "a/Docs/x", "x");
+    put(base / "a/Docs.uaem", "----rwe- 2018-07-08 09:10:11.00 my docs\n");   // a folder's sidecar
     stdfs::create_directories(base / "b");            // the shared descriptor's upper layer
     const DiskSpec spec = parse_descriptor(descriptor(t, base), from_path(base));
     build_image(spec, from_path(base / "m.hdf"));
@@ -512,6 +514,10 @@ TEST_P(ComposeMeta, MetadataSurvivesTheBuild) {
     EXPECT_EQ(e["plain"].comment_str(), "no exec");
     EXPECT_EQ(e["plain"].mtime_unix, 1620284889);
     EXPECT_TRUE(e.count("Odd*Name"));
+    ASSERT_TRUE(e.count("Docs"));
+    EXPECT_EQ(e["Docs"].protect, 0x01u);                // d denied
+    EXPECT_EQ(e["Docs"].comment_str(), "my docs");
+    EXPECT_EQ(e["Docs"].mtime_unix, 1531041011);
     EXPECT_FALSE(e.count("odd_name"));
 }
 
