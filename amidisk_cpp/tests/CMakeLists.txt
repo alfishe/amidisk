@@ -49,7 +49,8 @@ endif()
 
 # per-test scratch folders of the compose tests live in the build tree
 target_compile_definitions(amidisk_tests PRIVATE
-    AMIDISK_TEST_SCRATCH="${CMAKE_BINARY_DIR}/test-scratch")
+    AMIDISK_TEST_SCRATCH="${CMAKE_BINARY_DIR}/test-scratch"
+    AMIDISK_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../../data")
 
 include(GoogleTest)
 gtest_discover_tests(amidisk_tests)

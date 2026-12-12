@@ -683,6 +683,13 @@ std::string describe(const Candidate& c) { return amiga_to_utf8(c.describe()); }
 
 } // namespace
 
+// For libraries (compose): embed a file system driver (a hunk executable)
+// into the RDB; version from the file's $VER when not given.
+void add_fs_driver(RDisk& rdisk, const std::string& path, uint32_t dos_type,
+                   std::optional<std::pair<uint16_t, uint16_t>> version) {
+    embed_driver(rdisk, path, dos_type, version, 0x180);
+}
+
 // For libraries (compose): unpack an archive into `vol` at `path`; false when
 // `src` is not an archive this build reads.
 bool put_archive(Volume& vol, const std::string& src, const std::string& path) {

@@ -1,6 +1,6 @@
 # Layered volumes — Amiga disk images composed from host folders
 
-**Status:** design v0.2 (2026-12-11). C1 done; C2 in progress (sidecars, image and archive layers done).
+**Status:** design v0.3 (2026-12-11). C1 and C2 done (`amidisk compose plan|ls|build`).
 
 **One line:** describe an Amiga disk (floppy, or an RDB hard disk with any number of
 partitions) as stacks of layers — host folders, existing images and archives — and get a
@@ -235,6 +235,14 @@ Targets without links: the link is resolved (file copied) and reported.
 }
 ```
 
+Implemented keys (C1/C2): top level `version`, `disk` {`kind`, `size`, `heads`, `sectors`},
+`fixed_time`, `timezone` (`local` | `utc`), `partitions`; partition `name`, `label`, `dostype`,
+`block_size`, `bootable`, `bootpri`, `size`, `bootblock` (`1x`, `2x3x` — amidisk's
+`data/bootblocks/` — or a file; DOS\n volumes only), `fs_driver` (a path, or {`path`,
+`dostype`, `version` "M.R"}: embedded into the RDB as FSHD/LSEG), `layers`; layer `name`,
+`source` {`folder`} | {`image`, `partition`} | {`archive`}, `mount`, `from`, `include`, `exclude`,
+`whiteout`, `opaque`, `conflict`. `writable`, `on_delete` and `writes` come with C4/C5.
+
 `kind`: `adf` (`dd`/`hd`), `single` (RDB-less), `rdb`. `dostype` takes amidisk's names
 (`ffs-intl`, `pfs3`, `sfs`, `sfs2`, `ngfs`) or `DOS\3`-style strings or hex. Paths are relative
 to the descriptor; `~` is the home folder. Unknown keys are errors.
@@ -295,7 +303,7 @@ emulator-facing and C++ only; a Python port can follow if needed.
 | Phase | Content | Done when |
 |-------|---------|-----------|
 | C1 | descriptor, folder source (no sidecars), union, name rules, image builder for every target, CLI `plan`/`build`/`ls` | round-trip tests green for all targets |
-| C2 | sidecars (`.amimeta.json`, `.uaem`, `_UAEFSDB.___`), image and archive sources, links (Volume API extension), boot block, FSHD/LSEG | metadata and multi-partition tests green |
+| C2 | sidecars (`.amimeta.json`, `.uaem`, `_UAEFSDB.___`), image and archive sources, links (Volume API extension), boot block, FSHD/LSEG | done: metadata of files and folders on all 15 targets (`Volume::mkdir_with`, `Volume::set_date` in every engine), soft links on NGFS/SFS (host symlinks, image layers; hard links and FFS/PFS3 links reported), archives through a scratch NGFS volume |
 | C3 | content key + cache, `ComposedDisk`, C ABI; x5000-emu: run script takes a descriptor | x5000-emu boots a composed OS 4.1 FE disk |
 | C4 | session strategies `discard`/`delta`/`flat` | session tests green |
 | C5 | change attributor + write-back + journal | write-back tests green |

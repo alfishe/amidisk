@@ -41,6 +41,8 @@ add_library(libamicompose STATIC
     compose/sidecar.cpp
 )
 target_link_libraries(libamicompose PUBLIC libamidisk)
+target_compile_definitions(libamicompose PRIVATE
+    AMIDISK_DATA_DIR="${PROJECT_SOURCE_DIR}/../data")
 
 add_executable(amidisk main.cpp compose/compose_cli.cpp)
 target_compile_definitions(amidisk PRIVATE AMIDISK_VERSION="${PROJECT_VERSION}")

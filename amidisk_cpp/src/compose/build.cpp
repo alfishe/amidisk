@@ -4,6 +4,7 @@
 #include "blkdev/blkdev.h"
 #include "blkdev/bulk_cache.h"
 #include "cli_util.h"
+#include "commands.h"
 #include "fs/meta_cache.h"
 #include "fs/volume.h"
 #include "image.h"
@@ -121,6 +122,51 @@ void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildO
     }
 }
 
+std::vector<uint8_t> read_all(const std::string& path) {
+    std::ifstream in(to_path(path), std::ios::binary);
+    if (!in) throw ComposeError("cannot read " + path);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), {});
+}
+
+std::string data_dir() {
+    if (const char* e = std::getenv("AMIDISK_DATA")) return e;
+#ifdef AMIDISK_DATA_DIR
+    return AMIDISK_DATA_DIR;
+#else
+    return "data";
+#endif
+}
+
+// The two boot blocks of a DOS\n volume: dos type, checksum, boot code
+// [code: amidisk commands.cpp cmd_bootblock].
+void write_bootblock(Volume& vol, const PartitionSpec& part) {
+    if ((part.dos_type & 0xFFFFFF00u) != 0x444F5300u)
+        throw ComposeError(part.name + ": a boot block is only written to DOS\\n volumes "
+                                       "(the others keep their own first blocks)");
+    std::string file = part.bootblock;
+    if (file == "1x" || file == "2x3x")
+        file = from_path(to_path(data_dir()) / "bootblocks" / ("std_boot_" + file + ".bin"));
+    const auto payload = read_all(file);
+    auto& dev = vol.blkdev_ref();
+    const size_t size = dev->sector_size() * 2;
+    if (payload.size() > size - 12)
+        throw ComposeError(part.name + ": boot code too large (" + std::to_string(payload.size()) + " bytes)");
+    std::vector<uint8_t> b(size, 0);
+    auto put = [&](size_t off, uint32_t v) {
+        b[off] = uint8_t(v >> 24); b[off + 1] = uint8_t(v >> 16); b[off + 2] = uint8_t(v >> 8); b[off + 3] = uint8_t(v);
+    };
+    put(0, part.dos_type);
+    std::copy(payload.begin(), payload.end(), b.begin() + 12);
+    uint64_t acc = 0;
+    for (size_t i = 0; i < size; i += 4) {
+        if (i == 4) continue;
+        acc += uint32_t(b[i]) << 24 | uint32_t(b[i + 1]) << 16 | uint32_t(b[i + 2]) << 8 | b[i + 3];
+        if (acc > 0xFFFFFFFFull) acc = (acc & 0xFFFFFFFFull) + 1;
+    }
+    put(4, uint32_t(~acc));
+    dev->write(0, b);
+}
+
 void fill_partition(Volume& vol, const PartitionSpec& part, BuildResult& result,
                     const BuildOptions& o) {
     vol.format(part.label, part.dos_type);
@@ -135,6 +181,7 @@ void fill_partition(Volume& vol, const PartitionSpec& part, BuildResult& result,
         fill(vol, *root, part, o, sources, report);
     }
     vol.open();     // reread what the bulk cache wrote
+    if (!part.bootblock.empty()) write_bootblock(vol, part);
     if (o.check) {
         const CheckReport cr = vol.check(false);
         if (!cr.errors.empty())
@@ -173,6 +220,16 @@ BuildResult build_image(const DiskSpec& spec, const std::string& image_path,
                                           p.bootable, p.boot_pri))
                     throw ComposeError(p.name + ": does not fit");
             }
+            for (const auto& p : spec.partitions) {
+                if (!p.fs_driver) continue;
+                try {
+                    cli::add_fs_driver(*rdisk, p.fs_driver->path,
+                                       p.fs_driver->dos_type ? p.fs_driver->dos_type : p.dos_type,
+                                       p.fs_driver->version);
+                } catch (const std::exception& e) {
+                    throw ComposeError(p.name + ": fs_driver: " + e.what());
+                }
+            }
         }
         auto img = DiskImage::open(image_path, false);
         for (const auto& p : spec.partitions) {
@@ -185,6 +242,8 @@ BuildResult build_image(const DiskSpec& spec, const std::string& image_path,
             fill_partition(*vol, p, result, options);
         }
     } else {
+        if (spec.partitions[0].fs_driver)
+            throw ComposeError("fs_driver needs an RDB disk (disk.kind rdb)");
         auto dev = open_blkdev(image_path, false);
         auto vol = create_engine_for_dostype(dev, spec.partitions[0].dos_type);
         fill_partition(*vol, spec.partitions[0], result, options);

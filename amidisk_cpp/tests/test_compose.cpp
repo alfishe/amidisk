@@ -759,3 +759,56 @@ INSTANTIATE_TEST_SUITE_P(Targets, ComposeLinkTarget,
                          ::testing::Values("NGF\\\\0", "SFS\\\\2", "DOS\\\\3"),
                          [](const auto& info) { return std::string(info.param).substr(0, 3); });
 #endif
+
+// ---- boot blocks and RDB file system drivers (phase C2, step 6) ---------------
+
+#include "rdb/rdisk.h"
+
+TEST(ComposeBoot, AdfWithTheStandardBootBlock) {
+    const auto base = scratch("boot_adf");
+    put(base / "l/S/Startup-Sequence", "echo hi\n");
+    const DiskSpec spec = parse_descriptor(R"({"disk":{"kind":"adf"},"partitions":[{"dostype":"DOS\\1",
+        "label":"Boot","bootblock":"2x3x","layers":[{"source":{"folder":"l"}}]}]})", from_path(base));
+    build_image(spec, from_path(base / "b.adf"));
+    const std::string img = slurp(base / "b.adf");
+    ASSERT_GE(img.size(), 1024u);
+    EXPECT_EQ(img.substr(0, 4), std::string("DOS\x01", 4));
+    uint64_t acc = 0;
+    for (size_t i = 0; i < 1024; i += 4) {
+        acc += uint32_t(uint8_t(img[i])) << 24 | uint32_t(uint8_t(img[i + 1])) << 16 |
+               uint32_t(uint8_t(img[i + 2])) << 8 | uint8_t(img[i + 3]);
+        if (acc > 0xFFFFFFFFull) acc = (acc & 0xFFFFFFFFull) + 1;
+    }
+    EXPECT_EQ(uint32_t(acc), 0xFFFFFFFFu);                         // a valid boot block sum
+    const std::string code = slurp(to_path(AMIDISK_TEST_DATA) / "bootblocks/std_boot_2x3x.bin");
+    EXPECT_EQ(img.substr(12, code.size()), code);
+    auto di = DiskImage::open(from_path(base / "b.adf"), true);
+    std::map<std::string, std::string> got;
+    read_back(*di->get_volume("")->mount(), "", got);
+    EXPECT_EQ(got["S/Startup-Sequence"], "echo hi\n");
+}
+
+TEST(ComposeBoot, PFS3DriverEmbeddedInTheRdb) {
+    const auto base = scratch("boot_fshd");
+    put(base / "l/x", "x");
+    const std::string drv = from_path(to_path(AMIDISK_TEST_DATA) / "drivers/pfs3aio");
+    const DiskSpec spec = parse_descriptor(std::string(R"({"disk":{"size":"32M"},"partitions":[{
+        "dostype":"pfs3","bootable":true,"fs_driver":{"path":")") + drv + R"("},
+        "layers":[{"source":{"folder":"l"}}]}]})", from_path(base));
+    build_image(spec, from_path(base / "f.hdf"));
+    auto di = DiskImage::open(from_path(base / "f.hdf"), true);
+    ASSERT_NE(di->rdisk(), nullptr);
+    ASSERT_EQ(di->rdisk()->filesystems().size(), 1u);
+    EXPECT_EQ(di->rdisk()->filesystems()[0]->get_dos_type_str().substr(0, 5), "PFS\\3");
+}
+
+TEST(ComposeBoot, NoBootBlockOnOtherFileSystems) {
+    const auto base = scratch("boot_sfs");
+    stdfs::create_directories(base / "l");
+    const DiskSpec spec = parse_descriptor(R"({"disk":{"size":"16M"},"partitions":[{"dostype":"SFS\\0",
+        "bootblock":"2x3x","layers":[{"source":{"folder":"l"}}]}]})", from_path(base));
+    EXPECT_THROW(build_image(spec, from_path(base / "s.hdf")), ComposeError);
+    const DiskSpec single = parse_descriptor(R"({"disk":{"kind":"single","size":"8M"},"partitions":[{
+        "fs_driver":"x"}]})", from_path(base));
+    EXPECT_THROW(build_image(single, from_path(base / "s2.hdf")), ComposeError);
+}

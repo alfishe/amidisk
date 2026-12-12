@@ -51,6 +51,13 @@ struct PartitionSpec {
     bool bootable = false;
     int32_t boot_pri = 0;
     uint64_t size = 0;                  // bytes; 0 = the rest of the disk
+    std::string bootblock;              // "1x", "2x3x" or a file (DOS\n volumes only)
+    struct Driver {
+        std::string path;               // hunk executable embedded into the RDB (FSHD/LSEG)
+        uint32_t dos_type = 0;          // 0 = the partition's
+        std::optional<std::pair<uint16_t, uint16_t>> version;
+    };
+    std::optional<Driver> fs_driver;
     bool utc = false;                   // host times taken as Amiga time ("timezone": "utc");
                                         // default: local wall clock, as amidisk put/extract
     std::vector<LayerSpec> layers;

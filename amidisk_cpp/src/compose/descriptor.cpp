@@ -182,7 +182,7 @@ DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_
     for (const auto& pj : j["partitions"]) {
         const std::string where = "partitions[" + std::to_string(n++) + "]";
         only_keys(pj, {"name", "label", "dostype", "block_size", "bootable", "bootpri", "size",
-                       "layers"},
+                       "layers", "bootblock", "fs_driver"},
                   where);
         PartitionSpec p;
         p.name = str(pj, "name", where, "DH" + std::to_string(n - 1));
@@ -195,6 +195,29 @@ DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_
         p.bootable = pj.value("bootable", false);
         p.boot_pri = pj.value("bootpri", 0);
         p.size = size_of(pj, "size", where);
+        p.bootblock = str(pj, "bootblock", where);
+        if (!p.bootblock.empty() && p.bootblock != "1x" && p.bootblock != "2x3x")
+            p.bootblock = resolve(p.bootblock, base_dir);
+        if (pj.contains("fs_driver")) {
+            const json& f = pj["fs_driver"];
+            PartitionSpec::Driver drv;
+            if (f.is_string()) {
+                drv.path = resolve(f.get<std::string>(), base_dir);
+            } else {
+                only_keys(f, {"path", "dostype", "version"}, where + ".fs_driver");
+                drv.path = resolve(str(f, "path", where + ".fs_driver"), base_dir);
+                if (f.contains("dostype"))
+                    drv.dos_type = dos_type_of(str(f, "dostype", where + ".fs_driver"), where + ".fs_driver.dostype");
+                if (f.contains("version")) {
+                    unsigned a = 0, b = 0;
+                    if (std::sscanf(str(f, "version", where + ".fs_driver").c_str(), "%u.%u", &a, &b) < 1)
+                        throw ComposeError(where + ".fs_driver.version: M.R");
+                    drv.version = std::pair<uint16_t, uint16_t>(uint16_t(a), uint16_t(b));
+                }
+            }
+            if (drv.path.empty()) throw ComposeError(where + ".fs_driver: a path is required");
+            p.fs_driver = drv;
+        }
         p.utc = tz == "utc";
         if (pj.contains("layers")) {
             if (!pj["layers"].is_array()) throw ComposeError(where + ".layers: a list is expected");

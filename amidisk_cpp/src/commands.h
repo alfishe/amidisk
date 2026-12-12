@@ -7,8 +7,11 @@
 // The command set of the CLI. It mirrors amidisk_python/src/amidisk/cli.py:
 // same arguments, same behaviour, same exit codes. Every function returns the
 // process exit code and throws on errors that main() reports.
+#include <utility>
+
 namespace amidisk {
 class Volume;
+class RDisk;
 }
 
 namespace amidisk::cli {
@@ -16,6 +19,11 @@ namespace amidisk::cli {
 // Unpack an archive (tar, tar.gz, LHA, ZIP, 7z, RAR) into `vol` at `path`;
 // false when `src` is not an archive this build reads.
 bool put_archive(Volume& vol, const std::string& src, const std::string& path);
+
+// Embed a file system driver (hunk executable) into the RDB; the version
+// comes from the file's $VER string when not given.
+void add_fs_driver(RDisk& rdisk, const std::string& path, uint32_t dos_type,
+                   std::optional<std::pair<uint16_t, uint16_t>> version);
 
 struct CopyOptions {
     bool recursive = false;
