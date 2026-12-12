@@ -1,0 +1,215 @@
+#include "compose/compose.h"
+#include "compose/hostpath.h"
+
+#include "cli_util.h"
+
+#include <nlohmann/json.hpp>
+
+#include <cctype>
+#include <iomanip>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <sstream>
+
+namespace amidisk::compose {
+
+namespace stdfs = std::filesystem;
+using nlohmann::json;
+
+namespace {
+
+void only_keys(const json& j, const std::set<std::string>& allowed, const std::string& where) {
+    if (!j.is_object()) throw ComposeError(where + ": an object is expected");
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (!allowed.count(it.key())) throw ComposeError(where + ": unknown key '" + it.key() + "'");
+    }
+}
+
+std::string str(const json& j, const std::string& key, const std::string& where,
+                const std::string& def = "") {
+    if (!j.contains(key)) return def;
+    if (!j[key].is_string()) throw ComposeError(where + "." + key + ": a string is expected");
+    return j[key].get<std::string>();
+}
+
+std::vector<std::string> strs(const json& j, const std::string& key, const std::string& where) {
+    std::vector<std::string> out;
+    if (!j.contains(key)) return out;
+    const json& a = j[key];
+    if (a.is_string()) return {a.get<std::string>()};
+    if (!a.is_array()) throw ComposeError(where + "." + key + ": a list of strings is expected");
+    for (const auto& e : a) {
+        if (!e.is_string()) throw ComposeError(where + "." + key + ": a list of strings is expected");
+        out.push_back(e.get<std::string>());
+    }
+    return out;
+}
+
+uint64_t size_of(const json& j, const std::string& key, const std::string& where) {
+    if (!j.contains(key)) return 0;
+    if (j[key].is_number_unsigned()) return j[key].get<uint64_t>();
+    const std::string s = str(j, key, where);
+    if (s == "*" || s.empty()) return 0;
+    try {
+        return parse_size(s);
+    } catch (const std::exception& e) {
+        throw ComposeError(where + "." + key + ": " + e.what());
+    }
+}
+
+// "DOS\3", "SFS\2", "NGF\0", amidisk names ("ffs-intl", "sfs2"), hex "0x444F5303"
+uint32_t dos_type_of(const std::string& text, const std::string& where) {
+    if (text.size() == 5 && text[3] == '\\' && std::isdigit(static_cast<unsigned char>(text[4]))) {
+        return uint32_t(uint8_t(text[0])) << 24 | uint32_t(uint8_t(text[1])) << 16 |
+               uint32_t(uint8_t(text[2])) << 8 | uint32_t(text[4] - '0');
+    }
+    const uint32_t v = parse_dostype(text);
+    if (!v) throw ComposeError(where + ": unknown dostype '" + text + "'");
+    return v;
+}
+
+// "2026-12-11T00:00:00Z" or Unix seconds
+int64_t time_of(const json& j, const std::string& where) {
+    if (j.is_number_integer()) return j.get<int64_t>();
+    if (!j.is_string()) throw ComposeError(where + ": a date is expected");
+    std::tm tm{};
+    std::istringstream in(j.get<std::string>());
+    in >> std::get_time(&tm, "%Y-%m-%dT%H:%M:%S");
+    if (in.fail()) throw ComposeError(where + ": expected YYYY-MM-DDTHH:MM:SSZ");
+#ifdef _WIN32
+    return _mkgmtime(&tm);
+#else
+    return timegm(&tm);
+#endif
+}
+
+std::string resolve(const std::string& path, const std::string& base) {
+    if (path.empty()) return path;
+    stdfs::path p;
+    if (path[0] == '~') {
+        const char* home = std::getenv("HOME");
+#ifdef _WIN32
+        if (!home) home = std::getenv("USERPROFILE");
+#endif
+        p = stdfs::path(home ? home : "") / to_path(path.substr(path.size() > 1 ? 2 : 1));
+    } else {
+        p = to_path(path);
+        if (p.is_relative()) p = to_path(base) / p;
+    }
+    return from_path(p.lexically_normal());
+}
+
+std::string amiga_path(const std::string& utf8) {
+    std::string p = utf8_to_amiga(utf8);
+    while (!p.empty() && p.front() == '/') p.erase(p.begin());
+    while (!p.empty() && p.back() == '/') p.pop_back();
+    return p;
+}
+
+LayerSpec parse_layer(const json& j, const std::string& where, const std::string& base) {
+    only_keys(j, {"name", "source", "mount", "from", "include", "exclude", "whiteout", "opaque",
+                  "conflict"},
+              where);
+    LayerSpec l;
+    l.name = str(j, "name", where);
+    if (j.contains("source")) {
+        const json& s = j["source"];
+        only_keys(s, {"folder"}, where + ".source");
+        l.folder = resolve(str(s, "folder", where + ".source"), base);
+        if (l.folder.empty()) throw ComposeError(where + ".source: 'folder' is required");
+    }
+    l.mount = amiga_path(str(j, "mount", where));
+    l.from = str(j, "from", where);
+    l.include = strs(j, "include", where);
+    l.exclude = strs(j, "exclude", where);
+    for (const auto& w : strs(j, "whiteout", where)) l.whiteout.push_back(amiga_path(w));
+    for (const auto& o : strs(j, "opaque", where)) l.opaque.push_back(amiga_path(o));
+    const std::string c = str(j, "conflict", where, "shadow");
+    if (c != "shadow" && c != "error") throw ComposeError(where + ".conflict: shadow or error");
+    l.conflict_error = c == "error";
+    if (l.name.empty()) l.name = l.folder.empty() ? "layer" : from_path(to_path(l.folder).filename());
+    return l;
+}
+
+}  // namespace
+
+DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_dir) {
+    json j;
+    try {
+        j = json::parse(json_text);
+    } catch (const json::parse_error& e) {
+        throw ComposeError(std::string("descriptor: ") + e.what());
+    }
+    only_keys(j, {"version", "disk", "fixed_time", "partitions"}, "descriptor");
+    if (j.value("version", 1) != 1) throw ComposeError("descriptor: only version 1 is known");
+
+    DiskSpec d;
+    d.base_dir = base_dir;
+    if (j.contains("disk")) {
+        const json& k = j["disk"];
+        only_keys(k, {"kind", "size", "heads", "sectors"}, "disk");
+        const std::string kind = str(k, "kind", "disk", "rdb");
+        if (kind == "rdb") d.kind = DiskKind::Rdb;
+        else if (kind == "single") d.kind = DiskKind::Single;
+        else if (kind == "adf" || kind == "adf-dd") d.kind = DiskKind::Adf;
+        else if (kind == "adf-hd") { d.kind = DiskKind::Adf; d.adf_hd = true; }
+        else throw ComposeError("disk.kind: rdb, single, adf, adf-hd");
+        d.size = size_of(k, "size", "disk");
+        d.heads = k.value("heads", 0u);
+        d.sectors = k.value("sectors", 63u);
+    }
+    if (d.kind == DiskKind::Adf) d.size = d.adf_hd ? 1802240 : 901120;
+    if (j.contains("fixed_time")) d.fixed_time = time_of(j["fixed_time"], "fixed_time");
+
+    if (!j.contains("partitions") || !j["partitions"].is_array() || j["partitions"].empty())
+        throw ComposeError("descriptor: 'partitions' (a non-empty list) is required");
+    std::set<std::string> names;
+    int n = 0;
+    for (const auto& pj : j["partitions"]) {
+        const std::string where = "partitions[" + std::to_string(n++) + "]";
+        only_keys(pj, {"name", "label", "dostype", "block_size", "bootable", "bootpri", "size",
+                       "layers"},
+                  where);
+        PartitionSpec p;
+        p.name = str(pj, "name", where, "DH" + std::to_string(n - 1));
+        p.label = utf8_to_amiga(str(pj, "label", where, "Empty"));
+        p.dos_type = dos_type_of(str(pj, "dostype", where, d.kind == DiskKind::Adf ? "DOS\\0" : "DOS\\3"),
+                                 where + ".dostype");
+        p.block_size = pj.value("block_size", 512u);
+        if (p.block_size < 512 || p.block_size > 32768 || p.block_size % 512)
+            throw ComposeError(where + ".block_size: 512..32768, a multiple of 512");
+        p.bootable = pj.value("bootable", false);
+        p.boot_pri = pj.value("bootpri", 0);
+        p.size = size_of(pj, "size", where);
+        if (pj.contains("layers")) {
+            if (!pj["layers"].is_array()) throw ComposeError(where + ".layers: a list is expected");
+            int m = 0;
+            for (const auto& lj : pj["layers"])
+                p.layers.push_back(parse_layer(lj, where + ".layers[" + std::to_string(m++) + "]",
+                                               base_dir));
+        }
+        std::string key = p.name;
+        for (auto& c : key) c = char(std::toupper(static_cast<unsigned char>(c)));
+        if (!names.insert(key).second) throw ComposeError(where + ": duplicate name " + p.name);
+        d.partitions.push_back(std::move(p));
+    }
+    if (d.kind != DiskKind::Rdb && d.partitions.size() != 1)
+        throw ComposeError("descriptor: an " +
+                           std::string(d.kind == DiskKind::Adf ? "ADF" : "RDB-less") +
+                           " disk holds exactly one partition");
+    if (d.kind != DiskKind::Adf && !d.size) throw ComposeError("disk.size is required");
+    return d;
+}
+
+DiskSpec load_descriptor(const std::string& path) {
+    std::ifstream in(to_path(path), std::ios::binary);
+    if (!in) throw ComposeError("cannot read " + path);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const stdfs::path p = stdfs::absolute(to_path(path));
+    return parse_descriptor(ss.str(), from_path(p.parent_path()));
+}
+
+}  // namespace amidisk::compose

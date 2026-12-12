@@ -1,0 +1,155 @@
+#include "compose/compose.h"
+#include "compose/hostpath.h"
+
+#include "blkdev/blkdev.h"
+#include "blkdev/bulk_cache.h"
+#include "cli_util.h"
+#include "fs/meta_cache.h"
+#include "fs/volume.h"
+#include "image.h"
+#include "rdb/rdisk.h"
+
+#include <deque>
+#include <filesystem>
+#include <fstream>
+
+namespace amidisk::compose {
+
+namespace stdfs = std::filesystem;
+
+namespace {
+
+// Every date the engines write while it lives is the descriptor's fixed time.
+class FixedClock {
+public:
+    explicit FixedClock(const std::optional<int64_t>& unix_time) {
+        prev_ = meta::fixed_amiga_now().load();
+        if (unix_time) meta::fixed_amiga_now() = meta::from_unix(*unix_time);
+    }
+    ~FixedClock() { meta::fixed_amiga_now() = prev_; }
+
+private:
+    int64_t prev_;
+};
+
+std::vector<uint8_t> read_host(const std::string& path, uint64_t expect) {
+    std::ifstream in(to_path(path), std::ios::binary);
+    if (!in) throw ComposeError("cannot read " + path);
+    std::vector<uint8_t> data(expect);
+    in.read(reinterpret_cast<char*>(data.data()), std::streamsize(expect));
+    if (uint64_t(in.gcount()) != expect)
+        throw ComposeError(path + " changed size since the scan");
+    return data;
+}
+
+std::string join(const std::string& dir, const std::string& name) {
+    return dir.empty() ? name : dir + "/" + name;
+}
+
+// Directories breadth-first, then files, each level byte-wise by name: the
+// same inputs give the same block allocation.
+void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildOptions& o) {
+    std::deque<std::pair<const Node*, std::string>> dirs{{&root, ""}};
+    std::vector<std::pair<const Node*, std::string>> files;
+    while (!dirs.empty()) {
+        auto [d, path] = dirs.front();
+        dirs.pop_front();
+        for (const Node* c : ordered_children(*d)) {
+            const std::string p = join(path, c->name);
+            if (c->is_dir) {
+                vol.mkdir(p);
+                dirs.emplace_back(c, p);
+            } else {
+                files.emplace_back(c, p);
+            }
+        }
+    }
+    uint64_t done = 0;
+    for (const auto& [f, p] : files) {
+        WriteParams wp;
+        wp.protect = f->protect;
+        wp.comment = f->comment;
+        wp.mtime = f->mtime;
+        const auto data = read_host(f->host_path, f->size);
+        try {
+            vol.write_file(p, data, wp);
+        } catch (const std::exception& e) {
+            throw ComposeError(part.name + ":" + amiga_to_utf8(p) + ": " + e.what());
+        }
+        if (o.log && ++done % 1000 == 0)
+            o.log(part.name + ": " + std::to_string(done) + "/" + std::to_string(files.size()) +
+                  " files");
+    }
+}
+
+void fill_partition(Volume& vol, const PartitionSpec& part, BuildResult& result,
+                    const BuildOptions& o) {
+    vol.format(part.label, part.dos_type);
+    vol.open();
+    NameRules rules = NameRules::for_dos_type(part.dos_type);
+    rules.max_len = std::min(rules.max_len, vol.name_limit());
+    UnionReport report;
+    auto root = build_union(part, rules, report);
+    {
+        BulkGuard bulk(vol.blkdev_ref());
+        fill(vol, *root, part, o);
+    }
+    vol.open();     // reread what the bulk cache wrote
+    if (o.check) {
+        const CheckReport cr = vol.check(false);
+        if (!cr.errors.empty())
+            throw ComposeError(part.name + ": the built volume does not check: " + cr.errors.front());
+    }
+    if (o.log)
+        o.log(part.name + ": " + std::to_string(report.files) + " files, " +
+              std::to_string(report.dirs) + " folders, " + human_size(report.bytes));
+    result.reports.push_back(std::move(report));
+}
+
+}  // namespace
+
+BuildResult build_image(const DiskSpec& spec, const std::string& image_path,
+                        const BuildOptions& options) {
+    const stdfs::path out = to_path(image_path);
+    std::error_code ec;
+    if (stdfs::exists(out, ec) && !options.force)
+        throw ComposeError(image_path + " exists (force to overwrite)");
+    {
+        std::ofstream f(out, std::ios::binary | std::ios::trunc);
+        if (!f) throw ComposeError("cannot create " + image_path);
+    }
+    stdfs::resize_file(out, spec.size);     // sparse where the host supports it
+
+    FixedClock clock(spec.fixed_time);
+    BuildResult result;
+    result.image_size = spec.size;
+
+    if (spec.kind == DiskKind::Rdb) {
+        {
+            auto dev = open_blkdev(image_path, false);
+            auto rdisk = RDisk::create(dev, spec.sectors, spec.heads);
+            for (const auto& p : spec.partitions) {
+                if (!rdisk->add_partition(p.name, p.size, p.dos_type, p.block_size / 512,
+                                          p.bootable, p.boot_pri))
+                    throw ComposeError(p.name + ": does not fit");
+            }
+        }
+        auto img = DiskImage::open(image_path, false);
+        for (const auto& p : spec.partitions) {
+            VolumeRef* ref = img->get_volume(p.name);
+            if (!ref || !ref->partition()) throw ComposeError(p.name + ": partition not found");
+            const DosEnvec env = ref->partition()->dos_env();
+            auto vol = create_engine_for_dostype(ref->create_blkdev(), p.dos_type,
+                                                 std::max<uint32_t>(env.sec_per_blk, 1),
+                                                 env.reserved, env);
+            fill_partition(*vol, p, result, options);
+        }
+    } else {
+        auto dev = open_blkdev(image_path, false);
+        auto vol = create_engine_for_dostype(dev, spec.partitions[0].dos_type);
+        fill_partition(*vol, spec.partitions[0], result, options);
+    }
+    return result;
+}
+
+}  // namespace amidisk::compose

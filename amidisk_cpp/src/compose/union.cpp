@@ -1,0 +1,328 @@
+#include "compose/compose.h"
+#include "compose/hostpath.h"
+
+#include "cli_util.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <sys/stat.h>
+
+namespace amidisk::compose {
+
+namespace stdfs = std::filesystem;
+
+// ---- names -----------------------------------------------------------------
+
+NameRules NameRules::for_dos_type(uint32_t dos_type) {
+    NameRules r;
+    const uint32_t prefix = dos_type & 0xFFFFFF00u, v = dos_type & 0xFF;
+    if (prefix == 0x444F5300u) {                    // DOS\n
+        r.international = v >= 2;                   // DOS\0/\1: ASCII only
+        r.max_len = v >= 6 ? 107 : 30;              // DOS\6/\7: long names
+    } else if (prefix == 0x4E474600u) {             // NGF\n
+        r.max_len = 254;
+        r.reserved = {".restored"};                 // [code: amidisk fs/ngfs.cpp format]
+    } else {                                        // PFS\n, PDS\n, AFS\n, SFS\n
+        r.max_len = 107;
+        r.reserved = {".recycled"};                 // [code: fs/sfs.cpp, PFS3's deldir]
+    }
+    return r;
+}
+
+// The FFS hash's toupper: ASCII, and Latin-1 0xE0-0xFE (not 0xF7) in
+// international mode [code: amidisk fs/ffs.cpp, the AmigaOS dos.library rule].
+std::string NameRules::key(const std::string& name) const {
+    std::string k = name;
+    for (auto& ch : k) {
+        const uint8_t c = uint8_t(ch);
+        if (c >= 'a' && c <= 'z') ch = char(c - 32);
+        else if (international && c >= 0xE0 && c <= 0xFE && c != 0xF7) ch = char(c - 32);
+    }
+    return k;
+}
+
+Node* Node::child(const NameRules& rules, const std::string& n) const {
+    auto it = children.find(rules.key(n));
+    return it == children.end() ? nullptr : it->second.get();
+}
+
+std::vector<const Node*> ordered_children(const Node& dir) {
+    std::vector<const Node*> v;
+    for (const auto& [k, c] : dir.children) v.push_back(c.get());
+    std::sort(v.begin(), v.end(), [](const Node* a, const Node* b) { return a->name < b->name; });
+    return v;
+}
+
+// ---- glob ------------------------------------------------------------------
+
+namespace {
+
+bool glob_rec(const std::string& p, size_t pi, const std::string& s, size_t si) {
+    while (pi < p.size()) {
+        if (p.compare(pi, 2, "**") == 0) {
+            pi += 2;
+            if (pi < p.size() && p[pi] == '/') ++pi;      // "**/" also matches zero dirs
+            for (size_t k = si; k <= s.size(); ++k)
+                if (glob_rec(p, pi, s, k)) return true;
+            return false;
+        }
+        if (p[pi] == '*') {
+            ++pi;
+            for (size_t k = si; k <= s.size(); ++k) {
+                if (glob_rec(p, pi, s, k)) return true;
+                if (k < s.size() && s[k] == '/') break;
+            }
+            return false;
+        }
+        if (si >= s.size()) return false;
+        if (p[pi] == '?') {
+            if (s[si] == '/') return false;
+        } else if (p[pi] != s[si]) {
+            return false;
+        }
+        ++pi;
+        ++si;
+    }
+    return si == s.size();
+}
+
+}  // namespace
+
+bool glob_match(const std::string& pattern, const std::string& path, const NameRules& rules) {
+    return glob_rec(rules.key(utf8_to_amiga(pattern)), 0, rules.key(path), 0);
+}
+
+// ---- folder scan + union ---------------------------------------------------
+
+namespace {
+
+int64_t host_mtime(const stdfs::path& p) {
+#ifdef _WIN32
+    struct _stat64 st{};
+    if (_wstat64(p.c_str(), &st) != 0) return 0;
+    return int64_t(st.st_mtime);
+#else
+    struct stat st{};
+    if (::stat(p.c_str(), &st) != 0) return 0;
+    return int64_t(st.st_mtime);
+#endif
+}
+
+// Host files that never belong to an Amiga volume: metadata sidecars and
+// the host's own litter.
+bool service_file(const std::string& n) {
+    if (n == "_UAEFSDB.___" || n == ".amimeta.json" || n == ".DS_Store" || n == "Thumbs.db" ||
+        n == "desktop.ini")
+        return true;
+    if (n.size() > 5 && n.compare(n.size() - 5, 5, ".uaem") == 0) return true;
+    if (n.rfind("._", 0) == 0) return true;               // AppleDouble
+    return false;
+}
+
+std::vector<std::string> split(const std::string& path) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : path) {
+        if (c == '/') {
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+struct Ctx {
+    const PartitionSpec& part;
+    const NameRules& rules;
+    UnionReport& report;
+    int layer;
+    std::string lname(int i) const { return part.layers[size_t(i)].name; }
+    void note(const std::string& s) { report.lines.push_back(s); }
+};
+
+Node* ensure_dir(Node& root, const std::vector<std::string>& parts, Ctx& ctx) {
+    Node* cur = &root;
+    for (const auto& n : parts) {
+        Node* c = cur->child(ctx.rules, n);
+        if (c && !c->is_dir) {
+            ctx.note("replace " + ctx.part.name + ":" + amiga_to_utf8(n) + " (a file) with a directory (layer " +
+                     ctx.lname(ctx.layer) + ")");
+            cur->children.erase(ctx.rules.key(n));
+            c = nullptr;
+        }
+        if (!c) {
+            auto d = std::make_unique<Node>();
+            d->name = n;
+            d->is_dir = true;
+            d->layer = ctx.layer;
+            c = d.get();
+            cur->children[ctx.rules.key(n)] = std::move(d);
+        }
+        cur = c;
+    }
+    return cur;
+}
+
+Node* find(Node& root, const std::vector<std::string>& parts, const NameRules& rules) {
+    Node* cur = &root;
+    for (const auto& n : parts) {
+        if (!cur->is_dir) return nullptr;
+        cur = cur->child(rules, n);
+        if (!cur) return nullptr;
+    }
+    return cur;
+}
+
+bool included(const LayerSpec& l, const std::string& rel, bool is_dir, const NameRules& rules) {
+    for (const auto& x : l.exclude)
+        if (glob_match(x, rel, rules)) return false;
+    if (is_dir || l.include.empty()) return true;
+    for (const auto& x : l.include)
+        if (glob_match(x, rel, rules)) return true;
+    return false;
+}
+
+// Overlay host folder `dir` onto merged directory `into` (Amiga path `rel`).
+void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ctx) {
+    const LayerSpec& l = ctx.part.layers[size_t(ctx.layer)];
+    std::error_code ec;
+    std::vector<stdfs::directory_entry> entries;
+    for (const auto& e : stdfs::directory_iterator(dir, ec)) entries.push_back(e);
+    if (ec) throw ComposeError("cannot read " + from_path(dir) + ": " + ec.message());
+    std::sort(entries.begin(), entries.end(),
+              [](const auto& a, const auto& b) { return a.path().filename() < b.path().filename(); });
+
+    std::map<std::string, std::string> seen;           // key -> name, within this layer
+    for (const auto& e : entries) {
+        const std::string host_name = from_path(e.path().filename());
+        if (service_file(host_name)) continue;
+        const std::string name = utf8_to_amiga(host_name);
+        const std::string shown = ctx.part.name + ":" + (rel.empty() ? "" : amiga_to_utf8(rel) + "/") + host_name;
+        bool bad = name.find(':') != std::string::npos || name.find('/') != std::string::npos;
+        for (unsigned char c : name) bad |= c < 0x20;
+        if (bad) {
+            ctx.note("skip " + shown + ": not a valid Amiga name");
+            continue;
+        }
+        if (name.size() > ctx.rules.max_len) {
+            ctx.note("skip " + shown + ": longer than " + std::to_string(ctx.rules.max_len) +
+                     " bytes");
+            continue;
+        }
+        const std::string key = ctx.rules.key(name);
+        if (rel.empty() && std::any_of(ctx.rules.reserved.begin(), ctx.rules.reserved.end(),
+                                       [&](const std::string& r) { return ctx.rules.key(r) == key; })) {
+            ctx.note("skip " + shown + ": the file system makes its own");
+            continue;
+        }
+        if (auto it = seen.find(key); it != seen.end()) {
+            const std::string msg = "conflict " + shown + ": same name as '" +
+                                    amiga_to_utf8(it->second) + "' in layer " + l.name;
+            if (l.conflict_error) throw ComposeError(msg);
+            ctx.note(msg + " (kept the first)");
+            continue;
+        }
+        seen[key] = name;
+
+        const bool is_dir = e.is_directory(ec);
+        if (!is_dir && !e.is_regular_file(ec)) {
+            ctx.note("skip " + shown + ": not a file or folder");
+            continue;
+        }
+        const std::string child_rel = rel.empty() ? name : rel + "/" + name;
+        if (!included(l, child_rel, is_dir, ctx.rules)) continue;
+
+        Node* old = into.child(ctx.rules, name);
+        if (is_dir) {
+            if (old && !old->is_dir) {
+                ctx.note("replace " + shown + " (a file of layer " + ctx.lname(old->layer) +
+                         ") with a directory");
+                into.children.erase(key);
+                old = nullptr;
+            }
+            Node* d = old;
+            if (!d) {
+                auto n = std::make_unique<Node>();
+                n->name = name;
+                n->is_dir = true;
+                d = n.get();
+                into.children[key] = std::move(n);
+            }
+            d->layer = ctx.layer;
+            d->host_path = from_path(e.path());
+            d->mtime = host_mtime(e.path());
+            overlay(e.path(), *d, child_rel, ctx);
+        } else {
+            if (old) {
+                ctx.note(std::string(old->is_dir ? "replace " : "shadow ") + shown + " (layer " +
+                         l.name + " over " + ctx.lname(old->layer) + ")");
+                into.children.erase(key);
+            }
+            auto n = std::make_unique<Node>();
+            n->name = name;
+            n->layer = ctx.layer;
+            n->host_path = from_path(e.path());
+            n->size = e.file_size(ec);
+            n->mtime = host_mtime(e.path());
+            into.children[key] = std::move(n);
+        }
+    }
+}
+
+void count(const Node& n, UnionReport& r) {
+    for (const auto& [k, c] : n.children) {
+        if (c->is_dir) {
+            ++r.dirs;
+            count(*c, r);
+        } else {
+            ++r.files;
+            r.bytes += c->size;
+        }
+    }
+}
+
+}  // namespace
+
+std::unique_ptr<Node> build_union(const PartitionSpec& part, const NameRules& rules,
+                                  UnionReport& report) {
+    auto root = std::make_unique<Node>();
+    root->is_dir = true;
+    for (size_t i = 0; i < part.layers.size(); ++i) {
+        const LayerSpec& l = part.layers[i];
+        Ctx ctx{part, rules, report, int(i)};
+        for (const auto& w : l.whiteout) {
+            auto parts = split(w);
+            if (parts.empty()) continue;
+            const std::string last = parts.back();
+            parts.pop_back();
+            Node* dir = find(*root, parts, rules);
+            if (dir && dir->is_dir && dir->children.erase(rules.key(last)))
+                ctx.note("whiteout " + part.name + ":" + amiga_to_utf8(w) + " (layer " + l.name + ")");
+            else
+                ctx.note("whiteout " + part.name + ":" + amiga_to_utf8(w) + ": nothing below (layer " +
+                         l.name + ")");
+        }
+        for (const auto& o : l.opaque) {
+            Node* d = find(*root, split(o), rules);
+            if (d && d->is_dir && !d->children.empty()) {
+                d->children.clear();
+                ctx.note("opaque " + part.name + ":" + amiga_to_utf8(o) + " (layer " + l.name + ")");
+            }
+        }
+        if (l.folder.empty()) continue;
+        stdfs::path src = to_path(l.folder);
+        if (!l.from.empty()) src /= to_path(l.from);
+        std::error_code ec;
+        if (!stdfs::is_directory(src, ec))
+            throw ComposeError("layer " + l.name + ": " + from_path(src) + " is not a folder");
+        Node* at = ensure_dir(*root, split(l.mount), ctx);
+        overlay(src, *at, l.mount, ctx);
+    }
+    count(*root, report);
+    return root;
+}
+
+}  // namespace amidisk::compose

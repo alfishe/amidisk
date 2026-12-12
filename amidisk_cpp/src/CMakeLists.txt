@@ -33,9 +33,17 @@ add_library(libamidisk STATIC
 target_include_directories(libamidisk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(libamidisk PUBLIC CLI11::CLI11 nlohmann_json::nlohmann_json)
 
-add_executable(amidisk main.cpp)
+# Layered volumes (doc/layered-volumes-design.md)
+add_library(libamicompose STATIC
+    compose/descriptor.cpp
+    compose/union.cpp
+    compose/build.cpp
+)
+target_link_libraries(libamicompose PUBLIC libamidisk)
+
+add_executable(amidisk main.cpp compose/compose_cli.cpp)
 target_compile_definitions(amidisk PRIVATE AMIDISK_VERSION="${PROJECT_VERSION}")
 if(MSVC)
   target_sources(amidisk PRIVATE utf8.manifest)
 endif()
-target_link_libraries(amidisk PRIVATE libamidisk)
+target_link_libraries(amidisk PRIVATE libamicompose libamidisk)

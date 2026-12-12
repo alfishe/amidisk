@@ -1,0 +1,306 @@
+# Layered volumes — Amiga disk images composed from host folders
+
+**Status:** design v0.1 (2026-12-11). Implementation not started.
+
+**One line:** describe an Amiga disk (floppy, or an RDB hard disk with any number of
+partitions) as stacks of layers — host folders, existing images and archives — and get a
+bootable image that any emulator can use; the guest's changes stay in a session layer and can
+be flattened into a new image or written back as file operations into a writable folder layer.
+
+The model is the one unreal-ng uses for FAT/ISO media ("composite media",
+`docs/inprogress/2026-10-05-media-multisource/` there), moved onto Amiga file systems. What
+differs is the target: unreal-ng synthesises FAT sectors on the fly; here the volume is
+**built once with amidisk's own engines**, so every file system amidisk can write is a target
+from day one, with the same on-disk results as `amidisk put`.
+
+---
+
+## 1. Goals and non-goals
+
+### 1.1 Goals
+
+- **G1** One disk from layers: an OS from a folder (e.g. the AmigaOS 4.1 FE tree extracted
+  once), with any number of layers on top — drivers, patches, games, test data — each a folder,
+  an image partition or an archive. Layers are reusable and read-only by default.
+- **G2** Every file system amidisk writes: OFS/FFS `DOS\0`–`DOS\7` (international, dircache,
+  long names), PFS3 (`PFS\3`, `PDS\3`, `AFS\1`), SFS (`SFS\0`, `SFS\2`), NGFS (`NGF\0`); ADF
+  floppies (`DOS\0`/`DOS\1` with a boot block) and RDB hard disks with several partitions,
+  boot priorities, bootable flags and embedded file system drivers (`FSHD`/`LSEG`).
+- **G3** Amiga metadata survives the host: protection bits, comments, dates, links, names the
+  host cannot store; read from the sidecar formats emulators already use (WinUAE
+  `_UAEFSDB.___`, FS-UAE `.uaem`) and from amidisk's own.
+- **G4** Emulator-neutral runtime: a block device (C++ and C ABI) that x5000-emu (QEMU, C) and
+  quaesar-ng (WinUAE-based, C++) both mount; or simply a built image file plus the emulator's own
+  overlay (QEMU qcow2).
+- **G5** Sessions: the guest writes into a session layer; nothing under a source is changed
+  unless asked. Strategies after the session: discard, keep as delta, flatten into a new image,
+  write back into a writable folder layer.
+- **G6** Deterministic and cached: the same descriptor and the same layer contents give a
+  byte-identical image; a content key of the inputs reuses an earlier build.
+- **G7** A separate module with its own tests, built and tested without any emulator.
+
+### 1.2 Non-goals (v1)
+
+- **NG1** No on-the-fly sector synthesis (§3.1 explains why build-once).
+- **NG2** No live host sync: changes in a source folder take effect at the next build
+  (`rebuild` or automatically on the next open, by the content key).
+- **NG3** JXFS, FAT/CrossDOS (`MSD\0`, fat95), CDFS/ISO 9660 targets: not in amidisk; FAT may
+  come later as its own writer.
+- **NG4** No merging of two file systems at block level (two partitions are two layer stacks).
+- **NG5** No GPT/MBR targets other than the MBR-wrapped RDB amidisk already reads.
+
+---
+
+## 2. Concepts
+
+| Term | Meaning |
+|------|---------|
+| **Descriptor** | A JSON file (`*.amicompose.json`; YAML later) that describes the disk: geometry, partitions, and per partition a layer stack and write policy. |
+| **Layer** | A source of files: `folder`, `image` (a partition of an HDF/ADF/VHD, or an ADF), `archive` (LHA, ZIP, TAR, 7z, RAR — amidisk's readers). Bottom first. |
+| **Merged tree** | The union of a partition's layers after whiteouts, opaque directories, include/exclude and mount points: the files the built volume will hold, with metadata. |
+| **Build** | Format the partition with its file system and write the merged tree through the engine (bulk mode); the result is the **base image**, immutable once built. |
+| **Session layer** | The guest's block writes over the base image (`OverlayBlockDevice`: RAM, spilling to a file). |
+| **Flatten** | What happens to a session: `discard`, `delta` (keep the session file next to the descriptor, restored at the next open), `flat` (write base + session to a new image), `write-back` (diff and apply as file operations to a writable folder layer). |
+
+---
+
+## 3. Architecture
+
+```
+descriptor ──► DescriptorParser ──► DiskSpec { geometry, partitions[ PartSpec{ fs, layers[] } ] }
+                                            │
+       per partition                        ▼
+  Layer sources ──► LayerScanner ──► UnionBuilder ──► MergedTree (+ UnionReport)
+  (folder/image/archive)                    │
+                                            ▼
+                              ContentKey (descriptor + scans) ── cache hit? ──► base image
+                                            │ miss
+                                            ▼
+                          ImageBuilder: create image, RDB (amidisk rdb/), per partition
+                          format + bulk write via amidisk Volume engines, FSHD/LSEG,
+                          boot block ──► base image (sparse raw/HDF) in the cache
+                                            │
+                                            ▼
+        Runtime: ComposedDisk = base image (read-only) + OverlayBlockDevice (session)
+                 C++ BlockDevice / C ABI (amicompose_*) / or path for QEMU + qcow2
+                                            │
+                                            ▼
+        Flatten: discard | delta | flat | write-back ── ChangeAttributor (tree diff)
+                                                         ──► WriteBackPlan ──► folder layer
+```
+
+### 3.1 Why build once, not synthesise sectors
+
+unreal-ng synthesises FAT on the fly because FAT is flat (a FAT plus directory clusters and
+contiguous file runs). The Amiga file systems are not: FFS hash tables and extension chains,
+PFS3 anode trees and deldirs, SFS B-trees, object containers and bitmap blocks, NGFS's own
+trees. Generating them per sector would mean a second implementation of every one of them.
+amidisk already writes all of them, verified against the real handlers, and its bulk mode
+imports thousands of files quickly. A build is a one-off cost per change of the inputs and
+is cached (G6). Files are streamed from the sources (no temp copies).
+
+### 3.2 Layer sources
+
+- **folder**: a host directory. Scanned for names, sizes, host mtimes and sidecar metadata
+  (§4); contents are read only during the build. Per layer: `mount` (target sub-path), `from`
+  (source sub-path), `include`/`exclude` (glob on Amiga paths), `whiteout` (paths removed from
+  lower layers), `opaque` (directories whose lower content is hidden), `conflict`
+  (`shadow`, default, or `error`), `writable` and `on_delete` (§6).
+- **image**: a partition of an existing image (`image: path`, `partition: DH0|index`) or an ADF,
+  read through amidisk's engines; metadata comes from the file system itself.
+- **archive**: LHA/ZIP/TAR/7z/RAR through amidisk's archive readers; LHA keeps Amiga
+  protection bits and comments where the archive has them.
+
+### 3.3 Union rules
+
+Bottom first; an upper entry shadows a lower one with the same path under the **target file
+system's name equivalence**: case-insensitive, with the ASCII upper-casing of `DOS\0`/`DOS\1`
+and the international (Latin-1) upper-casing of `DOS\2`+, PFS3, SFS and NGFS. Directories merge;
+files replace. Within one layer two names that differ only in case are a conflict (reported;
+`error` policy fails the build). A name longer than the target's limit (30 bytes FFS, 107 long
+names/PFS3/SFS/NGFS — `Volume::name_limit()`) or containing `:` or `/` is reported and skipped,
+or shortened under `on_bad_name: truncate`. Every shadowing, whiteout, opaque hide and skip goes
+into a `UnionReport` (CLI `plan` prints it).
+
+### 3.4 Build
+
+- **Image**: sparse raw/HDF (default), VHD fixed on request; size from the descriptor or
+  computed from the merged trees plus `free` headroom per partition.
+- **Layout**: ADF (880 KB/1.76 MB, boot block `1x`/`2x3x`/file), RDB-less single volume, or RDB
+  with partitions (geometry, `bootpri`, bootable, `dostype`, block size, mask, max transfer),
+  file system drivers embedded from files (`fs_driver`), as `amidisk rdb`/`part add`/`fs-add`
+  do.
+- **Fill**: format, then write the merged tree in a fixed order (directories breadth-first by
+  byte-wise name, then files), bulk mode on, dates and protection from the merged tree, the
+  volume date from the descriptor (`fixed_time`) or the newest input; links last (§4.3).
+- **Check**: the engine's `check()` after the build (`--no-check` to skip).
+- **Cache**: `ContentKey` = hash of the descriptor's normalised form, the amidisk version and
+  per layer the scan (path, size, mtime, metadata; archive and image files by size+mtime+hash
+  of their headers). The base image is stored as `<cache>/<key>.hdf` with a small manifest;
+  `--rebuild` forces a new build.
+
+### 3.5 Runtime
+
+- **C++**: `ComposedDisk` (a `BlockDevice`): base image read-only + `OverlayBlockDevice`; `open`
+  builds or reuses the base, restores a `delta` if the policy says so.
+- **C ABI** (`amicompose.h`): `amicompose_open(descriptor, options, &err)`, `_size`, `_read`,
+  `_write`, `_flush`, `_close(strategy)`, `_last_error`; for QEMU a block driver later, and
+  right away the simpler path: `amicompose build` writes the base image and x5000-emu's run
+  script opens it with a qcow2 overlay (`-s` already uses snapshot=on).
+- **quaesar-ng**: WinUAE hardfiles take a file path: the built base image plus WinUAE's own
+  write handling, or the C++ `ComposedDisk` behind its hardfile hooks (phase 5).
+
+### 3.6 Flatten and write-back
+
+- `discard`, `delta` (session blocks to `<descriptor>.delta`, re-applied at the next open
+  while the base key is unchanged; a changed key makes the delta unusable: reported),
+  `flat` (base + session to a new image).
+- `write-back`: open the session volume with the engine, list it and diff it against the merged
+  tree (`ChangeAttributor`): created, modified (size/date/content hash), deleted, renamed (same
+  content hash, one delete + one create), mkdir/rmdir, protection/comment/date changes. Each
+  operation is attributed to the layer that supplied the original entry. Applied to layers with
+  `writable: true`: content into the topmost writable folder layer (copy-up for entries from
+  read-only layers); deletions as `on_delete` says — `whiteout` (default: recorded in the
+  layer's whiteout list), `delete`, `trash`, `ignore`; metadata into the layer's sidecar.
+  A host file changed since the build is a conflict (`on_conflict`: `skip`, default, or
+  `overwrite`). Every plan is printed before it is applied (`--dry-run`), and journaled.
+
+---
+
+## 4. Amiga metadata on the host
+
+### 4.1 Sidecars read
+
+| Format | Origin | Where | Carries |
+|--------|--------|-------|---------|
+| `_UAEFSDB.___` | WinUAE `filesys` | one per directory, 600-byte records | Amiga name (non-host-safe names), protection, comment |
+| `*.uaem` | FS-UAE / Amiberry | one text file per entry | protection string, date and time, comment |
+| `.amimeta.json` | this module | one per directory | protection, comment, date, link targets, explicit Amiga names |
+
+Precedence when several exist for one entry: `.amimeta.json`, then `.uaem`, then
+`_UAEFSDB.___`. Sidecars are never part of the merged tree. Written back (§3.6) only to
+`.amimeta.json`, plus `.uaem` when the layer asks for it (`sidecar: uaem`), so FS-UAE and
+Amiberry see the same attributes.
+
+### 4.2 Defaults without a sidecar
+
+Protection `----rwed` (0), comment empty, date = host mtime (UTC; the Amiga file systems store
+local time — the descriptor's `timezone` decides, default UTC like UAE), the archive bit as the
+target's default. Host names the Amiga cannot hold are mapped with the UAE `%xx` escaping in
+reverse when a sidecar is absent.
+
+### 4.3 Links
+
+Soft links from host symlinks (`link: soft`) or from sidecar entries; hard links from sidecar
+entries. Engines that store links (NGFS has hard and soft links; FFS has `ST_SOFTLINK` and
+`ST_LINKFILE/LINKDIR`; SFS soft links) need a `Volume` extension:
+`make_link(path, target, hard)` and `read_link(path)` — an amidisk library change in phase 2.
+Targets without links: the link is resolved (file copied) and reported.
+
+---
+
+## 5. Descriptor (v1, JSON)
+
+```json
+{
+  "version": 1,
+  "disk": { "kind": "rdb", "size": "2G", "heads": 16, "sectors": 63, "image": "hdf" },
+  "fixed_time": "2026-12-11T00:00:00Z",
+  "partitions": [
+    {
+      "name": "DH0", "label": "Workbench", "dostype": "SFS\\2", "block_size": 512,
+      "bootable": true, "bootpri": 0, "size": "1G", "fs_driver": "drivers/SmartFilesystem",
+      "layers": [
+        { "name": "os",      "source": { "folder": "~/amiga/os41fe" } },
+        { "name": "gfx",     "source": { "folder": "overlays/gfxkernel" }, "mount": "Kickstart" },
+        { "name": "no-ahi",  "whiteout": ["Devs/AudioModes/EMU10KX"] },
+        { "name": "user",    "source": { "folder": "work/os-user" }, "writable": true,
+          "on_delete": "whiteout" }
+      ],
+      "writes": { "session": "delta", "commit": "none" }
+    },
+    {
+      "name": "DH1", "label": "Games", "dostype": "NGF\\0", "size": "*",
+      "layers": [ { "source": { "archive": "games/quake2.lha" } },
+                  { "source": { "image": "old.hdf", "partition": "DH1" } } ]
+    }
+  ]
+}
+```
+
+`kind`: `adf` (`dd`/`hd`), `single` (RDB-less), `rdb`. `dostype` takes amidisk's names
+(`ffs-intl`, `pfs3`, `sfs`, `sfs2`, `ngfs`) or `DOS\3`-style strings or hex. Paths are relative
+to the descriptor; `~` is the home folder. Unknown keys are errors.
+
+---
+
+## 6. Module layout and API
+
+```
+amidisk_cpp/src/compose/          libamicompose (static), depends on libamidisk
+  descriptor.{h,cpp}              parse + validate + normalise (nlohmann::json)
+  sources/folder_source.*         scan + sidecars (uaefsdb.*, uaem.*, amimeta.*)
+  sources/image_source.*          a partition through amidisk engines
+  sources/archive_source.*        amidisk archive readers
+  merged_tree.*, union_builder.*  §3.3, UnionReport
+  name_rules.*                    per dostype equivalence, limits, escaping
+  content_key.*, build_cache.*    §3.4
+  image_builder.*                 §3.4 (rdb/ + fs engines + bulk mode)
+  composed_disk.*                 §3.5 runtime BlockDevice
+  change_attributor.*, writeback.*   §3.6
+  c_api.{h,cpp}                   amicompose_* (extern "C")
+amidisk_cpp/src/main.cpp          `amidisk compose plan|build|ls|diff|flatten|writeback`
+amidisk_cpp/tests/compose/        gtest, fixtures generated at run time
+```
+
+Python (`amidisk_python`) is the spec for the engines, not for this module: compose is
+emulator-facing and C++ only; a Python port can follow if needed.
+
+---
+
+## 7. Tests (gtest, fixtures generated at run time, no committed binaries)
+
+- **Descriptor**: valid/invalid documents, normalisation, error positions, relative paths.
+- **Sidecars**: `_UAEFSDB.___` records (written by a test helper per WinUAE's layout), `.uaem`
+  lines (protection strings, dates, comments with spaces), precedence.
+- **Union** (per name rule): shadowing, directory merge, whiteout, opaque, include/exclude,
+  `mount`/`from`, case conflicts in one layer, over-long and bad names, the report.
+- **Build round trip, parametrised over every target** (`DOS\0`–`DOS\7`, PFS3, SFS\0, SFS\2,
+  NGF\0, ADF): build, reopen with the engine, compare tree, contents (hash), protection,
+  comments, dates; engine `check()` clean.
+- **Determinism**: two builds of the same inputs are byte-identical; a changed mtime/size/
+  sidecar changes the key; unchanged inputs hit the cache.
+- **RDB**: several partitions, bootpri/bootable, FSHD/LSEG embedded and read back.
+- **Session/flatten**: writes through `ComposedDisk` never touch the base; `delta` restores;
+  `flat` equals base+session; a changed key rejects a stale delta.
+- **Write-back**: mutate a built volume with the engine (stand-in for the guest: create,
+  modify, delete, rename, protect, comment), diff → exact operation list; apply to a folder
+  layer; rebuild → the same tree as the mutated volume; conflicts and `on_delete` modes.
+- **C ABI**: open/read/write/close from a C test.
+- **Acceptance (outside the unit tests)**: x5000-emu boots AmigaOS 4.1 FE from a composed SFS\2
+  disk (OS folder + gfx/kernel overlay + test layer); quaesar-ng boots a composed OS 3.x FFS disk.
+- **Performance**: build time of the OS 4.1 FE tree (~20 000 files) per file system, tracked.
+
+---
+
+## 8. Phases
+
+| Phase | Content | Done when |
+|-------|---------|-----------|
+| C1 | descriptor, folder source (no sidecars), union, name rules, image builder for every target, CLI `plan`/`build`/`ls` | round-trip tests green for all targets |
+| C2 | sidecars (`.amimeta.json`, `.uaem`, `_UAEFSDB.___`), image and archive sources, links (Volume API extension), boot block, FSHD/LSEG | metadata and multi-partition tests green |
+| C3 | content key + cache, `ComposedDisk`, C ABI; x5000-emu: run script takes a descriptor | x5000-emu boots a composed OS 4.1 FE disk |
+| C4 | session strategies `discard`/`delta`/`flat` | session tests green |
+| C5 | change attributor + write-back + journal | write-back tests green |
+| C6 | quaesar-ng integration (hardfile from a descriptor) | quaesar-ng boots a composed disk |
+| C7 | YAML descriptors, FAT target (optional), performance work | — |
+
+---
+
+## 9. Open questions
+
+- Q1 Date semantics: UTC (UAE's choice) vs host local time for Amiga dates — default UTC,
+  descriptor `timezone` overrides.
+- Q2 Should a build also write `.info`-less drawers' icons? No: files only, as on the host.
+- Q3 NGFS and SFS\2 have no second implementation; acceptance under the real handlers (x5000-emu)
+  stays the oracle, as for amidisk itself.

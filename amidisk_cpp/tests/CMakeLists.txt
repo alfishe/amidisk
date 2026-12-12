@@ -26,6 +26,7 @@ add_executable(amidisk_tests
     test_rdb_rescue.cpp
     test_util.cpp
     test_parity_regressions.cpp
+    test_compose.cpp
     # test_matrix.cpp
     # test_rescue.cpp
     # test_cli.cpp
@@ -33,6 +34,7 @@ add_executable(amidisk_tests
 
 target_link_libraries(amidisk_tests
     PRIVATE
+    libamicompose
     libamidisk
     GTest::gtest_main
 )
@@ -44,6 +46,10 @@ if(Python3_Interpreter_FOUND)
         AMIDISK_PYTHON="${Python3_EXECUTABLE}"
         AMIDISK_PYTHON_SRC="${CMAKE_CURRENT_SOURCE_DIR}/../../amidisk_python/src")
 endif()
+
+# per-test scratch folders of the compose tests live in the build tree
+target_compile_definitions(amidisk_tests PRIVATE
+    AMIDISK_TEST_SCRATCH="${CMAKE_BINARY_DIR}/test-scratch")
 
 include(GoogleTest)
 gtest_discover_tests(amidisk_tests)

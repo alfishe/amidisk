@@ -1,7 +1,9 @@
 #pragma once
+
 // Support code shared by the SFS and NGFS engines: bounds-checked big-endian
 // access, a metadata block cache with per-operation undo, and Amiga time.
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -139,8 +141,16 @@ inline int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
     return era * 146097 + static_cast<int64_t>(doe) - 719468;
 }
 
+// A fixed "now" for every engine (Amiga seconds since 1978; < 0 = the clock),
+// so that composed images built from the same inputs are byte-identical.
+inline std::atomic<int64_t>& fixed_amiga_now() {
+    static std::atomic<int64_t> t{-1};
+    return t;
+}
+
 // The Amiga clock runs on local time.
 inline int64_t amiga_now() {
+    if (const int64_t f = fixed_amiga_now().load(); f >= 0) return f;
     std::time_t t = std::time(nullptr);
     std::tm tm{};
 #ifdef _WIN32

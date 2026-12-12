@@ -1,0 +1,414 @@
+// Layered volumes, phase C1 (doc/layered-volumes-design.md): descriptor,
+// name rules, union, image build round trip for every target, determinism.
+
+#include "compose/compose.h"
+#include "compose/hostpath.h"
+
+#include "cli_util.h"
+#include "fs/volume.h"
+#include "image.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <map>
+
+namespace stdfs = std::filesystem;
+using namespace amidisk;
+using namespace amidisk::compose;
+
+namespace {
+
+// A fresh folder under the build tree for each test.
+stdfs::path scratch(const std::string& test) {
+    stdfs::path p = to_path(AMIDISK_TEST_SCRATCH) / "compose" / test;
+    stdfs::remove_all(p);
+    stdfs::create_directories(p);
+    return p;
+}
+
+void put(const stdfs::path& p, const std::string& text, int64_t mtime = 1700000000) {
+    stdfs::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary) << text;
+    const auto t = stdfs::file_time_type::clock::now() +
+                   std::chrono::seconds(mtime - std::chrono::duration_cast<std::chrono::seconds>(
+                                                    std::chrono::system_clock::now().time_since_epoch())
+                                                    .count());
+    stdfs::last_write_time(p, t);
+}
+
+std::string slurp(const stdfs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+PartitionSpec part_with(std::vector<LayerSpec> layers, uint32_t dos_type = 0x444F5303) {
+    PartitionSpec p;
+    p.dos_type = dos_type;
+    p.layers = std::move(layers);
+    return p;
+}
+
+LayerSpec folder(const std::string& name, const stdfs::path& dir) {
+    LayerSpec l;
+    l.name = name;
+    l.folder = from_path(dir);
+    return l;
+}
+
+// Flatten a merged tree to "path" -> "F:<host file>" / "D"
+void flat(const Node& n, const std::string& at, std::map<std::string, std::string>& out) {
+    for (const Node* c : ordered_children(n)) {
+        const std::string p = at.empty() ? c->name : at + "/" + c->name;
+        out[p] = c->is_dir ? "D" : "F:" + from_path(to_path(c->host_path).filename()) +
+                                       "@" + std::to_string(c->layer);
+        if (c->is_dir) flat(*c, p, out);
+    }
+}
+
+// Read a built volume back: path -> content ("D" for folders)
+void read_back(Volume& v, const std::string& at, std::map<std::string, std::string>& out) {
+    for (const auto& e : v.list_dir(at)) {
+        const std::string p = at.empty() ? e.name_str() : at + "/" + e.name_str();
+        if (e.is_dir()) {
+            out[p] = "D";
+            read_back(v, p, out);
+        } else {
+            std::string data;
+            v.read_file(p, [&](std::span<const uint8_t> c) { data.append(c.begin(), c.end()); });
+            out[p] = data.size() <= 16 ? data
+                                       : "len " + std::to_string(data.size()) + " sum " +
+                                             std::to_string(std::hash<std::string>{}(data));
+        }
+    }
+}
+
+std::string summary(const std::string& data) {
+    return data.size() <= 16 ? data
+                             : "len " + std::to_string(data.size()) + " sum " +
+                                   std::to_string(std::hash<std::string>{}(data));
+}
+
+}  // namespace
+
+// ---- descriptor -------------------------------------------------------------
+
+TEST(ComposeDescriptor, ParsesAMinimalRdbDisk) {
+    const DiskSpec d = parse_descriptor(R"({
+        "disk": {"kind": "rdb", "size": "64M"},
+        "fixed_time": "2026-12-11T00:00:00Z",
+        "partitions": [{"name": "DH0", "label": "System", "dostype": "SFS\\2",
+                        "bootable": true, "bootpri": 2, "size": "32M",
+                        "layers": [{"name": "os", "source": {"folder": "os"}, "mount": "/C/"}]},
+                       {"name": "DH1", "dostype": "pfs3"}]})",
+                                        "/base");
+    EXPECT_EQ(d.kind, DiskKind::Rdb);
+    EXPECT_EQ(d.size, 64u << 20);
+    ASSERT_TRUE(d.fixed_time);
+    EXPECT_EQ(*d.fixed_time, 1796947200);
+    ASSERT_EQ(d.partitions.size(), 2u);
+    EXPECT_EQ(d.partitions[0].dos_type, 0x53465302u);
+    EXPECT_TRUE(d.partitions[0].bootable);
+    EXPECT_EQ(d.partitions[0].boot_pri, 2);
+    EXPECT_EQ(d.partitions[0].size, 32u << 20);
+    EXPECT_EQ(d.partitions[0].layers[0].mount, "C");
+    EXPECT_EQ(to_path(d.partitions[0].layers[0].folder), to_path("/base/os"));
+    EXPECT_EQ(d.partitions[1].dos_type, parse_dostype("pfs3"));
+    EXPECT_EQ(d.partitions[1].size, 0u);
+}
+
+TEST(ComposeDescriptor, RejectsUnknownKeysAndBadValues) {
+    EXPECT_THROW(parse_descriptor(R"({"disk":{"size":"8M"},"partitions":[{"colour":1}]})", "/"),
+                 ComposeError);
+    EXPECT_THROW(parse_descriptor(R"({"disk":{"size":"8M"},"partitions":[{"dostype":"XYZ"}]})", "/"),
+                 ComposeError);
+    EXPECT_THROW(parse_descriptor(R"({"disk":{"size":"8M"},"partitions":[{"block_size":700}]})", "/"),
+                 ComposeError);
+    EXPECT_THROW(parse_descriptor(R"({"disk":{"kind":"adf"},"partitions":[{},{}]})", "/"),
+                 ComposeError);
+    EXPECT_THROW(parse_descriptor(R"({"disk":{"size":"8M"},"partitions":[{"name":"DH0"},{"name":"dh0"}]})",
+                                  "/"),
+                 ComposeError);
+    EXPECT_THROW(parse_descriptor(R"({"partitions":[{}]})", "/"), ComposeError);   // no size
+    const DiskSpec adf = parse_descriptor(R"({"disk":{"kind":"adf"},"partitions":[{}]})", "/");
+    EXPECT_EQ(adf.size, 901120u);
+    EXPECT_EQ(adf.partitions[0].dos_type, 0x444F5300u);
+}
+
+// ---- names, globs -----------------------------------------------------------
+
+TEST(ComposeNames, FoldingAndLimitsFollowTheDosType) {
+    const auto ofs = NameRules::for_dos_type(0x444F5300);
+    const auto intl = NameRules::for_dos_type(0x444F5303);
+    const std::string e_acute = "\xE9", E_acute = "\xC9";      // Latin-1
+    EXPECT_EQ(ofs.key("abc"), "ABC");
+    EXPECT_EQ(ofs.key(e_acute), e_acute);                      // DOS\0: ASCII only
+    EXPECT_EQ(intl.key(e_acute), E_acute);
+    EXPECT_EQ(intl.key("\xF7"), "\xF7");                        // division sign stays
+    EXPECT_EQ(ofs.max_len, 30u);
+    EXPECT_EQ(NameRules::for_dos_type(0x444F5307).max_len, 107u);
+    EXPECT_EQ(NameRules::for_dos_type(0x53465302).max_len, 107u);
+    EXPECT_EQ(NameRules::for_dos_type(0x4E474600).max_len, 254u);
+}
+
+TEST(ComposeNames, Globs) {
+    const auto r = NameRules::for_dos_type(0x444F5303);
+    EXPECT_TRUE(glob_match("*.info", "Disk.info", r));
+    EXPECT_FALSE(glob_match("*.info", "C/Disk.info", r));
+    EXPECT_TRUE(glob_match("**/*.info", "C/Disk.info", r));
+    EXPECT_TRUE(glob_match("**/*.info", "Disk.info", r));
+    EXPECT_TRUE(glob_match("c/l?st", "C/List", r));            // case-insensitive
+    EXPECT_FALSE(glob_match("C/*", "C/a/b", r));
+    EXPECT_TRUE(glob_match("C/**", "C/a/b", r));
+}
+
+// ---- union ------------------------------------------------------------------
+
+TEST(ComposeUnion, UpperLayersShadowAndFoldersMerge) {
+    const auto t = scratch("shadow");
+    put(t / "a/C/Dir", "dir-a");
+    put(t / "a/C/List", "list-a");
+    put(t / "a/S/Startup-Sequence", "ss-a");
+    put(t / "b/c/list", "list-b");                     // same name, other case
+    put(t / "b/Devs/x.device", "dev-b");
+    const auto rules = NameRules::for_dos_type(0x444F5303);
+    UnionReport rep;
+    auto root = build_union(part_with({folder("a", t / "a"), folder("b", t / "b")}), rules, rep);
+    std::map<std::string, std::string> m;
+    flat(*root, "", m);
+    EXPECT_EQ(m["C"], "D");
+    EXPECT_EQ(m["C/Dir"], "F:Dir@0");
+    EXPECT_EQ(m["C/list"], "F:list@1");                // the upper name and file
+    EXPECT_EQ(m.count("C/List"), 0u);
+    EXPECT_EQ(m["Devs/x.device"], "F:x.device@1");
+    EXPECT_EQ(m["S/Startup-Sequence"], "F:Startup-Sequence@0");
+    EXPECT_EQ(rep.files, 4u);
+    EXPECT_EQ(rep.dirs, 3u);
+    ASSERT_FALSE(rep.lines.empty());
+    EXPECT_NE(rep.lines[0].find("shadow"), std::string::npos);
+}
+
+TEST(ComposeUnion, WhiteoutOpaqueMountFromIncludeExclude) {
+    const auto t = scratch("rules");
+    put(t / "os/C/Dir", "x");
+    put(t / "os/C/Format", "x");
+    put(t / "os/Devs/Old/a", "x");
+    put(t / "os/Devs/Old/b", "x");
+    put(t / "os/Prefs/x.info", "x");
+    put(t / "os/Prefs/Locale", "x");
+    put(t / "add/new/kernel", "k");
+    put(t / "add/new/skip.bak", "k");
+    put(t / "add/other/zzz", "z");
+
+    LayerSpec wipe;
+    wipe.name = "wipe";
+    wipe.whiteout = {"C/Format", "Nope"};
+    wipe.opaque = {"Devs/Old"};
+    LayerSpec add = folder("add", t / "add");
+    add.from = "new";
+    add.mount = "Kickstart";
+    add.exclude = {"**/*.bak"};
+    LayerSpec os = folder("os", t / "os");
+    os.exclude = {"**/*.info"};
+
+    const auto rules = NameRules::for_dos_type(0x444F5303);
+    UnionReport rep;
+    auto root = build_union(part_with({os, wipe, add}), rules, rep);
+    std::map<std::string, std::string> m;
+    flat(*root, "", m);
+    EXPECT_EQ(m.count("C/Format"), 0u);
+    EXPECT_EQ(m.count("C/Dir"), 1u);
+    EXPECT_EQ(m["Devs/Old"], "D");
+    EXPECT_EQ(m.count("Devs/Old/a"), 0u);
+    EXPECT_EQ(m.count("Prefs/x.info"), 0u);
+    EXPECT_EQ(m.count("Prefs/Locale"), 1u);
+    EXPECT_EQ(m["Kickstart/kernel"], "F:kernel@2");
+    EXPECT_EQ(m.count("Kickstart/skip.bak"), 0u);
+    EXPECT_EQ(m.count("other/zzz"), 0u);
+    EXPECT_EQ(m.count("Kickstart/zzz"), 0u);
+    bool saw_nothing = false;
+    for (const auto& l : rep.lines) saw_nothing |= l.find("Nope: nothing below") != std::string::npos;
+    EXPECT_TRUE(saw_nothing);
+}
+
+TEST(ComposeUnion, BadNamesServiceFilesAndCaseConflicts) {
+    const auto t = scratch("names");
+    put(t / "l/ok", "1");
+    put(t / "l/.DS_Store", "junk");
+    put(t / "l/ok.uaem", "----rwed 2020-01-01 00:00:00.00");
+    put(t / "l/_UAEFSDB.___", "x");
+    put(t / "l" / std::string(31, 'n'), "long");      // over FFS's 30
+    const auto ffs = NameRules::for_dos_type(0x444F5303);
+    UnionReport rep;
+    auto root = build_union(part_with({folder("l", t / "l")}), ffs, rep);
+    std::map<std::string, std::string> m;
+    flat(*root, "", m);
+    EXPECT_EQ(m.size(), 1u);
+    EXPECT_EQ(m.count("ok"), 1u);
+    // the same folder under long names keeps the long one
+    UnionReport rep2;
+    auto root2 = build_union(part_with({folder("l", t / "l")}, 0x444F5307),
+                             NameRules::for_dos_type(0x444F5307), rep2);
+    EXPECT_EQ(rep2.files, 2u);
+
+#if !defined(__APPLE__) && !defined(_WIN32)
+    // two names that differ in case only (case-sensitive hosts)
+    put(t / "c/File", "1");
+    put(t / "c/FILE", "2");
+    UnionReport rep3;
+    auto r3 = build_union(part_with({folder("c", t / "c")}), ffs, rep3);
+    EXPECT_EQ(rep3.files, 1u);
+    LayerSpec strict = folder("c", t / "c");
+    strict.conflict_error = true;
+    UnionReport rep4;
+    EXPECT_THROW(build_union(part_with({strict}), ffs, rep4), ComposeError);
+#endif
+}
+
+// ---- build round trip -------------------------------------------------------
+
+namespace {
+
+struct Target {
+    const char* name;
+    const char* kind;       // rdb / single / adf
+    const char* dostype;
+    const char* size;
+};
+
+std::ostream& operator<<(std::ostream& os, const Target& t) { return os << t.name; }
+
+const Target kTargets[] = {
+    {"OFS", "rdb", "DOS\\0", "16M"},   {"FFS", "rdb", "DOS\\1", "16M"},
+    {"OFSIntl", "rdb", "DOS\\2", "16M"}, {"FFSIntl", "rdb", "DOS\\3", "16M"},
+    {"OFSDC", "rdb", "DOS\\4", "16M"}, {"FFSDC", "rdb", "DOS\\5", "16M"},
+    {"OFSLong", "rdb", "DOS\\6", "16M"}, {"FFSLong", "rdb", "DOS\\7", "16M"},
+    {"PFS3", "rdb", "PFS\\3", "16M"},  {"SFS0", "rdb", "SFS\\0", "16M"},
+    {"SFS2", "rdb", "SFS\\2", "16M"},  {"NGFS", "rdb", "NGF\\0", "64M"},
+    {"Single", "single", "DOS\\3", "8M"}, {"AdfOFS", "adf", "DOS\\0", ""},
+    {"AdfFFS", "adf", "DOS\\1", ""},
+};
+
+std::string descriptor(const Target& t, const stdfs::path& base) {
+    std::string disk = std::string(R"("disk":{"kind":")") + t.kind + "\"";
+    if (*t.size) disk += std::string(R"(,"size":")") + t.size + "\"";
+    disk += "}";
+    return std::string("{") + disk + R"(,"fixed_time":"2026-12-11T00:00:00Z","partitions":[{"name":"DH0","label":"Test","dostype":")" +
+           std::string(t.dostype).replace(3, 1, "\\\\") + R"(","layers":[{"name":"a","source":{"folder":"a"}},{"name":"b","source":{"folder":"b"},"whiteout":["C/Gone"]}]}]})";
+}
+
+void make_inputs(const stdfs::path& base) {
+    put(base / "a/C/Dir", std::string(3000, 'd'));
+    put(base / "a/C/Gone", "gone");
+    put(base / "a/S/Startup-Sequence", "C:Dir\n");
+    put(base / "a/Empty/.keep-me-out.uaem", "");   // a service file: Empty stays empty
+    put(base / "b/C/Dir", "upper dir");
+    put(base / "b/Big", std::string(70000, 'B'));
+    put(base / "b/deep/er/est/file", "x");
+    put(base / "b/.restored/x", "copied from an NGFS volume");   // made by NGFS itself
+    put(base / "b/.recycled/y", "copied from an SFS volume");    // made by SFS/PFS3 itself
+}
+
+class ComposeBuild : public ::testing::TestWithParam<Target> {};
+
+}  // namespace
+
+TEST_P(ComposeBuild, RoundTripThroughTheEngine) {
+    const Target& t = GetParam();
+    const auto base = scratch(std::string("build_") + t.name);
+    make_inputs(base);
+    const DiskSpec spec = parse_descriptor(descriptor(t, base), from_path(base));
+    const auto img_path = from_path(base / "out.hdf");
+    BuildResult r = build_image(spec, img_path);
+    ASSERT_EQ(r.reports.size(), 1u);
+    const std::string dt0 = t.dostype;
+    EXPECT_EQ(r.reports[0].files,
+              dt0.rfind("NGF", 0) == 0 || dt0.rfind("SFS", 0) == 0 || dt0.rfind("PFS", 0) == 0 ? 5u : 6u);
+
+    auto img = DiskImage::open(img_path, true);
+    VolumeRef* ref = img->get_volume(std::string(t.kind) == "rdb" ? "DH0" : "");
+    ASSERT_NE(ref, nullptr);
+    Volume* v = ref->mount();
+    ASSERT_NE(v, nullptr);
+    EXPECT_EQ(v->get_label(), "Test");
+    std::map<std::string, std::string> got;
+    read_back(*v, "", got);
+    // the file system's own folder replaces the source's copy; elsewhere the
+    // copy is an ordinary folder
+    const std::string dt = t.dostype;
+    const bool ngfs = dt.rfind("NGF", 0) == 0, sfs_pfs = dt.rfind("SFS", 0) == 0 || dt.rfind("PFS", 0) == 0;
+    if (ngfs) {
+        EXPECT_EQ(got.count(".restored/x"), 0u);
+    } else {
+        EXPECT_EQ(got[".restored/x"], summary("copied from an NGFS volume"));
+        got.erase(".restored/x");
+    }
+    if (sfs_pfs) {
+        EXPECT_EQ(got.count(".recycled/y"), 0u);
+    } else {
+        EXPECT_EQ(got[".recycled/y"], summary("copied from an SFS volume"));
+        got.erase(".recycled/y");
+    }
+    got.erase(".recycled");
+    got.erase(".restored");
+    const std::map<std::string, std::string> want = {
+        {"Big", summary(std::string(70000, 'B'))}, {"C", "D"},  {"C/Dir", "upper dir"},
+        {"Empty", "D"},                   {"S", "D"},           {"S/Startup-Sequence", "C:Dir\n"},
+        {"deep", "D"},                    {"deep/er", "D"},     {"deep/er/est", "D"},
+        {"deep/er/est/file", "x"},
+    };
+    EXPECT_EQ(got, want);
+    for (const auto& e : v->list_dir("S")) {
+        EXPECT_EQ(e.protect, 0u);
+        EXPECT_EQ(e.mtime_unix, 1700000000);
+    }
+    const CheckReport cr = v->check(true);
+    EXPECT_TRUE(cr.errors.empty()) << (cr.errors.empty() ? "" : cr.errors[0]);
+}
+
+TEST_P(ComposeBuild, SameInputsGiveTheSameBytes) {
+    const Target& t = GetParam();
+    const auto base = scratch(std::string("det_") + t.name);
+    make_inputs(base);
+    const DiskSpec spec = parse_descriptor(descriptor(t, base), from_path(base));
+    build_image(spec, from_path(base / "1.hdf"));
+    build_image(spec, from_path(base / "2.hdf"));
+    EXPECT_TRUE(slurp(base / "1.hdf") == slurp(base / "2.hdf"));
+}
+
+INSTANTIATE_TEST_SUITE_P(AllTargets, ComposeBuild, ::testing::ValuesIn(kTargets),
+                         [](const auto& info) { return std::string(info.param.name); });
+
+TEST(ComposeBuildRdb, SeveralPartitionsBootFlags) {
+    const auto base = scratch("multi");
+    put(base / "sys/S/Startup-Sequence", "x");
+    put(base / "work/readme", "y");
+    const DiskSpec spec = parse_descriptor(R"({"disk":{"size":"96M"},"fixed_time":0,
+        "partitions":[{"name":"DH0","label":"Sys","dostype":"DOS\\3","bootable":true,"bootpri":5,
+                       "size":"24M","layers":[{"source":{"folder":"sys"}}]},
+                      {"name":"DH1","label":"Work","dostype":"SFS\\0",
+                       "layers":[{"source":{"folder":"work"}}]}]})",
+                                           from_path(base));
+    build_image(spec, from_path(base / "m.hdf"));
+    auto img = DiskImage::open(from_path(base / "m.hdf"), true);
+    ASSERT_NE(img->rdisk(), nullptr);
+    const auto& parts = img->rdisk()->partitions();
+    ASSERT_EQ(parts.size(), 2u);
+    EXPECT_EQ(parts[0]->drv_name(), "DH0");
+    EXPECT_EQ(parts[0]->dos_env().dos_type, 0x444F5303u);
+    EXPECT_EQ(parts[1]->dos_env().dos_type, 0x53465300u);
+    std::map<std::string, std::string> a, b;
+    read_back(*img->get_volume("DH0")->mount(), "", a);
+    read_back(*img->get_volume("DH1")->mount(), "", b);
+    EXPECT_EQ(a["S/Startup-Sequence"], "x");
+    EXPECT_EQ(b["readme"], "y");
+}
+
+TEST(ComposeBuildRdb, RefusesToOverwrite) {
+    const auto base = scratch("nooverwrite");
+    put(base / "x", "y");
+    const DiskSpec spec = parse_descriptor(R"({"disk":{"kind":"adf"},"partitions":[{}]})",
+                                           from_path(base));
+    EXPECT_THROW(build_image(spec, from_path(base / "x")), ComposeError);
+}

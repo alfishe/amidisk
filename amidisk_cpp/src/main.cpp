@@ -3,6 +3,7 @@
 // -l) are conveniences of this build.
 
 #include "commands.h"
+#include "compose/compose_cli.h"
 
 #include <CLI/CLI.hpp>
 
@@ -271,6 +272,27 @@ int run(int argc, char** argv) {
     sync_cmd->add_flag("--checksum", sync.checksum, "compare contents instead of size/mtime");
     sync_cmd->add_flag("--bulk", sync.bulk, "batch writes to the image (faster)");
     sync_cmd->callback([&] { action = [&] { return cmd_sync(src, dst, sync); }; });
+
+    auto compose = command("compose", "build a disk image from layers of host folders "
+                                      "(descriptor *.amicompose.json)");
+    compose->require_subcommand(1);
+    std::string descriptor;
+    bool no_check = false;
+    auto c_plan = compose->add_subcommand("plan", "show what each partition gets from its layers");
+    c_plan->add_option("descriptor", descriptor, "descriptor file")->required();
+    c_plan->callback([&] { action = [&] { return amidisk::compose::cmd_compose_plan(descriptor); }; });
+    auto c_ls = compose->add_subcommand("ls", "list a partition's merged tree");
+    c_ls->add_option("descriptor", descriptor, "descriptor file")->required();
+    c_ls->add_option("-p,--partition", name, "partition (default: the first)");
+    c_ls->callback([&] { action = [&] { return amidisk::compose::cmd_compose_ls(descriptor, name); }; });
+    auto c_build = compose->add_subcommand("build", "build the image");
+    c_build->add_option("descriptor", descriptor, "descriptor file")->required();
+    c_build->add_option("image", out, "output image")->required();
+    c_build->add_flag("--force", force, "overwrite an existing image");
+    c_build->add_flag("--no-check", no_check, "skip the file system check after the build");
+    c_build->callback([&] {
+        action = [&] { return amidisk::compose::cmd_compose_build(descriptor, out, force, !no_check); };
+    });
 
     auto help = command("help", "show detailed help for a specific command (or 'all')");
     std::string topic;

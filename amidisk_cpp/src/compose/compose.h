@@ -1,0 +1,129 @@
+#pragma once
+
+// Layered volumes: Amiga disks composed from host folders
+// (doc/layered-volumes-design.md).  Phase C1: descriptor, folder layers,
+// union, image build for every file system amidisk writes.
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace amidisk::compose {
+
+class ComposeError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// ---- descriptor ------------------------------------------------------------
+
+struct LayerSpec {
+    std::string name;
+    std::string folder;                 // host folder (absolute after parsing); empty = no source
+    std::string mount;                  // Amiga sub-path the layer lands in ("" = root)
+    std::string from;                   // sub-path of the source taken ("" = all)
+    std::vector<std::string> include;   // globs on Amiga paths relative to the partition root
+    std::vector<std::string> exclude;
+    std::vector<std::string> whiteout;  // paths removed from lower layers
+    std::vector<std::string> opaque;    // directories whose lower content is hidden
+    bool conflict_error = false;        // "conflict": "error" (default "shadow")
+};
+
+struct PartitionSpec {
+    std::string name = "DH0";           // drive name (RDB) / volume name
+    std::string label = "Empty";
+    uint32_t dos_type = 0x444F5303;     // DOS\3
+    uint32_t block_size = 512;
+    bool bootable = false;
+    int32_t boot_pri = 0;
+    uint64_t size = 0;                  // bytes; 0 = the rest of the disk
+    std::vector<LayerSpec> layers;
+};
+
+enum class DiskKind { Rdb, Single, Adf };
+
+struct DiskSpec {
+    DiskKind kind = DiskKind::Rdb;
+    uint64_t size = 0;                  // bytes (ADF: from adf_hd)
+    bool adf_hd = false;
+    uint32_t heads = 0;                 // 0 = amidisk's default
+    uint32_t sectors = 63;
+    std::optional<int64_t> fixed_time;  // Unix seconds; every date the build writes
+    std::vector<PartitionSpec> partitions;
+    std::string base_dir;               // the descriptor's folder
+};
+
+// Parse a descriptor (JSON text); paths are resolved against base_dir.
+DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_dir);
+DiskSpec load_descriptor(const std::string& path);
+
+// ---- names -----------------------------------------------------------------
+
+// How the target file system compares and limits names.
+struct NameRules {
+    bool international = true;          // Latin-1 case folding (DOS\2+, PFS3, SFS, NGFS)
+    uint32_t max_len = 30;
+    // Root entries the file system makes itself when it is formatted (NGFS
+    // ".restored", SFS and PFS3 ".recycled"): a source's copy is skipped.
+    std::vector<std::string> reserved;
+
+    static NameRules for_dos_type(uint32_t dos_type);
+    std::string key(const std::string& amiga_name) const;   // equivalence key
+};
+
+// ---- merged tree -----------------------------------------------------------
+
+struct Node {
+    std::string name;                   // Amiga name (Latin-1 bytes)
+    bool is_dir = false;
+    std::string host_path;              // file content (UTF-8 host path); dirs: the last source
+    uint64_t size = 0;
+    int64_t mtime = 0;                  // Unix seconds
+    uint32_t protect = 0;
+    std::string comment;
+    int layer = -1;                     // index of the layer that supplied it
+    std::map<std::string, std::unique_ptr<Node>> children;   // by NameRules::key
+
+    Node* child(const NameRules& rules, const std::string& name) const;
+};
+
+struct UnionReport {
+    std::vector<std::string> lines;     // "shadow DH0:path (layer a over b)" etc.
+    uint32_t files = 0, dirs = 0;
+    uint64_t bytes = 0;
+};
+
+// Merge a partition's layers (bottom first).  Throws ComposeError on an
+// error-policy conflict or an unreadable source.
+std::unique_ptr<Node> build_union(const PartitionSpec& part, const NameRules& rules,
+                                  UnionReport& report);
+
+// Children in build order: byte-wise by Amiga name.
+std::vector<const Node*> ordered_children(const Node& dir);
+
+// ---- build -----------------------------------------------------------------
+
+struct BuildOptions {
+    bool force = false;                 // overwrite an existing image
+    bool check = true;                  // run the engine's check() afterwards
+    std::function<void(const std::string&)> log;
+};
+
+struct BuildResult {
+    std::vector<UnionReport> reports;   // per partition
+    uint64_t image_size = 0;
+};
+
+BuildResult build_image(const DiskSpec& spec, const std::string& image_path,
+                        const BuildOptions& options = {});
+
+// Glob on Amiga paths: '*' and '?' within a name, '**' across '/';
+// case folded as the rules say.
+bool glob_match(const std::string& pattern, const std::string& path, const NameRules& rules);
+
+}  // namespace amidisk::compose
