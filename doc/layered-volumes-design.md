@@ -1,6 +1,6 @@
 # Layered volumes — Amiga disk images composed from host folders
 
-**Status:** design v0.6 (2026-12-12). C1–C5 done (`amidisk compose plan|ls|build|image|session|flatten|writeback`, `amicompose.h`).
+**Status:** design v0.7 (2026-12-12). C1–C6 done (`amidisk compose plan|ls|build|image|session|flatten|writeback`, `amicompose.h`).
 
 **One line:** describe an Amiga disk (floppy, or an RDB hard disk with any number of
 partitions) as stacks of layers — host folders, existing images and archives — and get a
@@ -346,7 +346,7 @@ emulator-facing and C++ only; a Python port can follow if needed.
 | C3 | content key + cache, `ComposedDisk`, C ABI; x5000-emu: run script takes a descriptor | done: `content_key` (md5 of the normalised descriptor and a stat scan — sizes and dates, not contents, as make does; sidecars by hash), `build_cached` (build beside, then rename), `open_composed` (base read-only + `OverlayBlockDevice`), `amicompose.h` C interface, `amidisk compose image` (path on stdout); x5000-emu `run-x5000.sh -s X.amicompose.json` boots AmigaOS 4.1 FE composed from three layers; a cache hit over the 26 000-file tree takes 0.15 s. No eviction of old cache images yet |
 | C4 | session strategies `discard`/`delta`/`flat` | done: disk-level `writes`, `ComposedSession`, delta file bound to the base key, flatten, C interface and CLI; x5000-emu: a delta (qcow2) kept across boots, refused on another base; flat written after exit and passing `amidisk check` |
 | C5 | change attributor + write-back + journal | done: on all 15 targets a session (create, modify, copy-up, delete own/lower/both, mkdir, bits+comment) written back and rebuilt equals the session (kinds, bits, comments, dates, data); a second write-back finds nothing; local time zone; on_delete modes; skips; a stale base refused |
-| C6 | quaesar-ng integration (hardfile from a descriptor) | quaesar-ng boots a composed disk |
+| C6 | quaesar-ng integration (hardfile from a descriptor) | done: quaesar-ng (branch dbg-dev, `-DAMIDISK_DIR=`) adds `amidisk_cpp/src` with `AMIDISK_LIBRARY_ONLY` and its own `nlohmann_json::nlohmann_json`; `hardfile_host.cpp` opens `*.amicompose.json` through `amicompose.h` (sector I/O, a bounce buffer for unaligned requests, `amicompose_finish` at close). An A1200 with Kickstart 3.1.4 booted a disk composed from OS 3.1.4 (an image layer) and a writable folder layer: its Startup-Sequence (from the folder) wrote the Version output to SYS:, and at shutdown write-back put the file into the folder and whited out a deleted Disk.info; the next build holds both. libamidisk no longer links CLI11 (only the executable) |
 | C7 | YAML descriptors, FAT target (optional), performance work | — |
 
 ---

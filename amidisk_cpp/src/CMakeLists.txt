@@ -31,7 +31,10 @@ add_library(libamidisk STATIC
 )
 
 target_include_directories(libamidisk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(libamidisk PUBLIC CLI11::CLI11 nlohmann_json::nlohmann_json)
+# CLI11 only for the executable: the libraries are embedded in emulators
+# (quaesar-ng adds this folder with AMIDISK_LIBRARY_ONLY and its own
+# nlohmann_json::nlohmann_json target).
+target_link_libraries(libamidisk PUBLIC nlohmann_json::nlohmann_json)
 
 # Layered volumes (doc/layered-volumes-design.md)
 add_library(libamicompose STATIC
@@ -46,11 +49,16 @@ add_library(libamicompose STATIC
 )
 target_link_libraries(libamicompose PUBLIC libamidisk)
 target_compile_definitions(libamicompose PRIVATE
-    AMIDISK_DATA_DIR="${PROJECT_SOURCE_DIR}/../data")
+    AMIDISK_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../data")
+
+option(AMIDISK_LIBRARY_ONLY "Only libamidisk and libamicompose (embedding)" OFF)
+if(AMIDISK_LIBRARY_ONLY)
+  return()
+endif()
 
 add_executable(amidisk main.cpp compose/compose_cli.cpp)
 target_compile_definitions(amidisk PRIVATE AMIDISK_VERSION="${PROJECT_VERSION}")
 if(MSVC)
   target_sources(amidisk PRIVATE utf8.manifest)
 endif()
-target_link_libraries(amidisk PRIVATE libamicompose libamidisk)
+target_link_libraries(amidisk PRIVATE libamicompose libamidisk CLI11::CLI11)
