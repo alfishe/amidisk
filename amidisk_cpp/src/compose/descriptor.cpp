@@ -152,7 +152,7 @@ DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_
     } catch (const json::parse_error& e) {
         throw ComposeError(std::string("descriptor: ") + e.what());
     }
-    only_keys(j, {"version", "disk", "fixed_time", "timezone", "partitions"}, "descriptor");
+    only_keys(j, {"version", "disk", "fixed_time", "timezone", "partitions", "writes"}, "descriptor");
     const std::string tz = str(j, "timezone", "descriptor", "local");
     if (tz != "local" && tz != "utc") throw ComposeError("timezone: local or utc");
     if (j.value("version", 1) != 1) throw ComposeError("descriptor: only version 1 is known");
@@ -174,6 +174,17 @@ DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_
     }
     if (d.kind == DiskKind::Adf) d.size = d.adf_hd ? 1802240 : 901120;
     if (j.contains("fixed_time")) d.fixed_time = time_of(j["fixed_time"], "fixed_time");
+    if (j.contains("writes")) {
+        const json& w = j["writes"];
+        only_keys(w, {"session", "delta", "flat"}, "writes");
+        const std::string ses = str(w, "session", "writes", "discard");
+        if (ses == "discard") d.writes.session = DiskSpec::Session::Discard;
+        else if (ses == "delta") d.writes.session = DiskSpec::Session::Delta;
+        else if (ses == "flat") d.writes.session = DiskSpec::Session::Flat;
+        else throw ComposeError("writes.session: discard, delta or flat");
+        d.writes.delta = resolve(str(w, "delta", "writes"), base_dir);
+        d.writes.flat = resolve(str(w, "flat", "writes"), base_dir);
+    }
 
     if (!j.contains("partitions") || !j["partitions"].is_array() || j["partitions"].empty())
         throw ComposeError("descriptor: 'partitions' (a non-empty list) is required");
@@ -244,8 +255,10 @@ DiskSpec load_descriptor(const std::string& path) {
     if (!in) throw ComposeError("cannot read " + path);
     std::stringstream ss;
     ss << in.rdbuf();
-    const stdfs::path p = stdfs::absolute(to_path(path));
-    return parse_descriptor(ss.str(), from_path(p.parent_path()));
+    const stdfs::path p = stdfs::absolute(to_path(path)).lexically_normal();
+    DiskSpec d = parse_descriptor(ss.str(), from_path(p.parent_path()));
+    d.descriptor_path = from_path(p);
+    return d;
 }
 
 }  // namespace amidisk::compose

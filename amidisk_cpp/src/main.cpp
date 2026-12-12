@@ -295,6 +295,20 @@ int run(int argc, char** argv) {
     c_image->callback([&] {
         action = [&] { return amidisk::compose::cmd_compose_image(descriptor, cache_dir, quiet); };
     });
+    auto c_session = compose->add_subcommand("session", "print the descriptor's session policy and file");
+    c_session->add_option("descriptor", descriptor, "descriptor file")->required();
+    c_session->callback([&] { action = [&] { return amidisk::compose::cmd_compose_session(descriptor); }; });
+    std::string delta_file;
+    auto c_flat = compose->add_subcommand("flatten", "write base image + delta as a new image");
+    c_flat->add_option("descriptor", descriptor, "descriptor file")->required();
+    c_flat->add_option("image", out, "output image")->required();
+    c_flat->add_option("--delta", delta_file, "delta file (default: the descriptor's)");
+    c_flat->add_option("--cache", cache_dir, "cache folder");
+    c_flat->callback([&] {
+        action = [&] {
+            return amidisk::compose::cmd_compose_flatten(descriptor, out, delta_file, cache_dir);
+        };
+    });
     auto c_build = compose->add_subcommand("build", "build the image");
     c_build->add_option("descriptor", descriptor, "descriptor file")->required();
     c_build->add_option("image", out, "output image")->required();

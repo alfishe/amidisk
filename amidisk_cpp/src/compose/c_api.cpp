@@ -10,6 +10,7 @@
 using namespace amidisk;
 
 struct amicompose_disk {
+    std::unique_ptr<compose::ComposedSession> session;
     std::shared_ptr<BlockDevice> dev;
     std::string error;
 };
@@ -47,7 +48,8 @@ amicompose_disk* amicompose_open(const char* descriptor, const char* cache_dir, 
     try {
         const auto spec = compose::load_descriptor(descriptor ? descriptor : "");
         auto d = std::make_unique<amicompose_disk>();
-        d->dev = compose::open_composed(spec, cache_dir ? cache_dir : "");
+        d->session = std::make_unique<compose::ComposedSession>(spec, cache_dir ? cache_dir : "");
+        d->dev = d->session->device();
         return d.release();
     } catch (const std::exception& e) {
         set_err(err, errlen, e.what());
@@ -85,6 +87,36 @@ int amicompose_flush(amicompose_disk* d) {
     if (!d) return -1;
     try {
         d->dev->flush();
+        return 0;
+    } catch (const std::exception& e) {
+        d->error = e.what();
+        return -1;
+    }
+}
+
+int amicompose_finish(amicompose_disk* d, char* path_out, size_t path_len) {
+    if (!d) return -1;
+    try {
+        const std::string p = d->session->finish();
+        if (path_out && path_len) {
+            std::strncpy(path_out, p.c_str(), path_len - 1);
+            path_out[path_len - 1] = '\0';
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        d->error = e.what();
+        return -1;
+    }
+}
+
+int amicompose_save(amicompose_disk* d, const char* kind, const char* path) {
+    if (!d) return -1;
+    try {
+        const std::string k = kind ? kind : "", p = path ? path : "";
+        if (p.empty()) throw compose::ComposeError("no path");
+        if (k == "delta") d->session->save_delta(p);
+        else if (k == "flat") d->session->flatten(p);
+        else throw compose::ComposeError("kind: delta or flat");
         return 0;
     } catch (const std::exception& e) {
         d->error = e.what();

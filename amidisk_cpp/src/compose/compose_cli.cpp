@@ -83,4 +83,33 @@ int cmd_compose_image(const std::string& descriptor, const std::string& cache_di
     return 0;
 }
 
+int cmd_compose_session(const std::string& descriptor) {
+    const DiskSpec d = load_descriptor(descriptor);
+    switch (d.writes.session) {
+    case DiskSpec::Session::Discard:
+        std::cout << "discard\n";
+        break;
+    case DiskSpec::Session::Delta:
+        std::cout << "delta " << (d.writes.delta.empty() ? d.descriptor_path + ".delta" : d.writes.delta) << "\n";
+        break;
+    case DiskSpec::Session::Flat:
+        std::cout << "flat " << (d.writes.flat.empty() ? d.descriptor_path + ".flat.hdf" : d.writes.flat) << "\n";
+        break;
+    }
+    return 0;
+}
+
+int cmd_compose_flatten(const std::string& descriptor, const std::string& out,
+                        const std::string& delta, const std::string& cache_dir) {
+    DiskSpec d = load_descriptor(descriptor);
+    if (!delta.empty()) {
+        d.writes.session = DiskSpec::Session::Delta;
+        d.writes.delta = delta;
+    }
+    ComposedSession s(d, cache_dir);
+    s.flatten(out);
+    std::cout << "flattened " << out << " (" << s.restored_blocks() << " sectors from the delta)\n";
+    return 0;
+}
+
 }  // namespace amidisk::compose

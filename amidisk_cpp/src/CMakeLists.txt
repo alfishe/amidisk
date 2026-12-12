@@ -40,6 +40,7 @@ add_library(libamicompose STATIC
     compose/build.cpp
     compose/sidecar.cpp
     compose/cache.cpp
+    compose/session.cpp
     compose/c_api.cpp
 )
 target_link_libraries(libamicompose PUBLIC libamidisk)

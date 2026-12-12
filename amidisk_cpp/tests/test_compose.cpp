@@ -936,3 +936,122 @@ TEST(ComposeCache, TheKeyDoesNotDependOnTheWorkingFolder) {
     stdfs::current_path(here);
     EXPECT_EQ(k1, k2);
 }
+
+// ---- sessions: discard, delta, flat (phase C4) --------------------------------
+
+namespace {
+
+const char* kSessionDescriptor = R"({"disk":{"size":"16M"},"fixed_time":0,"timezone":"utc",
+    "writes":{"session":"delta"},
+    "partitions":[{"name":"DH0","label":"Ses","dostype":"SFS\\0","layers":[{"source":{"folder":"l"}}]}]})";
+
+// Write a file through the engine onto a session's device, as a guest would.
+void guest_write(const std::shared_ptr<BlockDevice>& dev, const std::string& path,
+                 const std::string& text) {
+    DiskImage img(dev, "", true);
+    Volume* v = img.get_volume("DH0")->mount();
+    v->write_file(path, std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
+}
+
+std::map<std::string, std::string> tree_of(const std::shared_ptr<BlockDevice>& dev) {
+    DiskImage img(dev, "", false);
+    std::map<std::string, std::string> m;
+    read_back(*img.get_volume("DH0")->mount(), "", m);
+    m.erase(".recycled");
+    return m;
+}
+
+}  // namespace
+
+TEST(ComposeSession, DeltaComesBackOnTheSameBaseOnly) {
+    const auto base = scratch("session_delta");
+    put(base / "l/a", "aaaa", 1600000000);
+    write_descriptor(base, kSessionDescriptor);
+    const std::string desc = from_path(base / "d.amicompose.json");
+    std::string image;
+    {
+        ComposedSession s(load_descriptor(desc));
+        EXPECT_EQ(s.restored_blocks(), 0u);
+        image = s.base_image();
+        guest_write(s.device(), "guest", "written by the guest");
+        EXPECT_GT(s.dirty_blocks(), 0u);
+        EXPECT_EQ(s.finish(), desc + ".delta");
+    }
+    const std::string base_bytes = slurp(to_path(image));
+    {
+        ComposedSession s(load_descriptor(desc));
+        EXPECT_GT(s.restored_blocks(), 0u);
+        auto t = tree_of(s.device());
+        EXPECT_EQ(t["guest"], summary("written by the guest"));
+        EXPECT_EQ(t["a"], "aaaa");
+        guest_write(s.device(), "second", "and again");
+        s.finish();
+    }
+    {
+        ComposedSession s(load_descriptor(desc));
+        auto t = tree_of(s.device());
+        EXPECT_EQ(t["guest"], summary("written by the guest"));
+        EXPECT_EQ(t["second"], "and again");
+    }
+    EXPECT_TRUE(slurp(to_path(image)) == base_bytes);          // the base never changes
+    // other inputs, another base: the delta does not fit it
+    put(base / "l/b", "new", 1600000000);
+    EXPECT_THROW(ComposedSession(load_descriptor(desc)), ComposeError);
+}
+
+TEST(ComposeSession, FlattenMakesAStandaloneImage) {
+    const auto base = scratch("session_flat");
+    put(base / "l/a", "aaaa", 1600000000);
+    std::string d = kSessionDescriptor;
+    d.replace(d.find("\"delta\"}"), 8, "\"flat\"}");
+    write_descriptor(base, d);
+    const std::string desc = from_path(base / "d.amicompose.json");
+    ComposedSession s(load_descriptor(desc));
+    guest_write(s.device(), "guest", "flattened");
+    EXPECT_EQ(s.finish(), desc + ".flat.hdf");
+    auto img = DiskImage::open(desc + ".flat.hdf", true);
+    std::map<std::string, std::string> t;
+    read_back(*img->get_volume("DH0")->mount(), "", t);
+    EXPECT_EQ(t["guest"], "flattened");
+    EXPECT_EQ(t["a"], "aaaa");
+    const CheckReport cr = img->get_volume("DH0")->mount()->check(true);
+    EXPECT_TRUE(cr.errors.empty());
+}
+
+TEST(ComposeSession, DiscardLeavesNothing) {
+    const auto base = scratch("session_discard");
+    put(base / "l/a", "aaaa", 1600000000);
+    std::string d = kSessionDescriptor;
+    d.replace(d.find(R"("writes":{"session":"delta"},)"), std::string(R"("writes":{"session":"delta"},)").size(), "");
+    write_descriptor(base, d);
+    const std::string desc = from_path(base / "d.amicompose.json");
+    ComposedSession s(load_descriptor(desc));
+    guest_write(s.device(), "guest", "gone");
+    EXPECT_EQ(s.finish(), "");
+    EXPECT_FALSE(stdfs::exists(to_path(desc + ".delta")));
+    EXPECT_EQ(tree_of(ComposedSession(load_descriptor(desc)).device()).count("guest"), 0u);
+}
+
+TEST(ComposeCApi, FinishAndSave) {
+    const auto base = scratch("capi_session");
+    put(base / "l/a", "aaaa", 1600000000);
+    write_descriptor(base, kSessionDescriptor);
+    const std::string desc = from_path(base / "d.amicompose.json");
+    char err[256], path[1024];
+    amicompose_disk* d = amicompose_open(desc.c_str(), nullptr, err, sizeof err);
+    ASSERT_NE(d, nullptr) << err;
+    std::vector<uint8_t> b(512, 0x77);
+    ASSERT_EQ(amicompose_write(d, 512 * 2000, b.data(), b.size()), 0);
+    ASSERT_EQ(amicompose_save(d, "flat", (desc + ".copy.hdf").c_str()), 0) << amicompose_last_error(d);
+    ASSERT_EQ(amicompose_finish(d, path, sizeof path), 0) << amicompose_last_error(d);
+    EXPECT_EQ(std::string(path), desc + ".delta");
+    EXPECT_EQ(amicompose_save(d, "zip", "x"), -1);
+    amicompose_close(d);
+    const std::string flat = slurp(to_path(desc + ".copy.hdf"));
+    EXPECT_EQ(uint8_t(flat[512 * 2000]), 0x77);
+    d = amicompose_open(desc.c_str(), nullptr, err, sizeof err);
+    std::vector<uint8_t> r(512);
+    ASSERT_EQ(amicompose_read(d, 512 * 2000, r.data(), r.size()), 0);
+    EXPECT_EQ(r, b);                                            // the delta came back
+    amicompose_close(d);
+}

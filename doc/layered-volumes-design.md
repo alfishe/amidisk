@@ -1,6 +1,6 @@
 # Layered volumes — Amiga disk images composed from host folders
 
-**Status:** design v0.4 (2026-12-11). C1, C2, C3 done (`amidisk compose plan|ls|build|image`, `amicompose.h`).
+**Status:** design v0.5 (2026-12-11). C1–C4 done (`amidisk compose plan|ls|build|image|session|flatten`, `amicompose.h`).
 
 **One line:** describe an Amiga disk (floppy, or an RDB hard disk with any number of
 partitions) as stacks of layers — host folders, existing images and archives — and get a
@@ -158,6 +158,17 @@ into a `UnionReport` (CLI `plan` prints it).
 - `discard`, `delta` (session blocks to `<descriptor>.delta`, re-applied at the next open
   while the base key is unchanged; a changed key makes the delta unusable: reported),
   `flat` (base + session to a new image).
+- Implemented (C4): a disk-level key `"writes": {"session": "discard"|"delta"|"flat",
+  "delta": PATH, "flat": PATH}` — the session is one block layer over the whole disk, so it is
+  set per disk, not per partition (write-back, C5, stays per layer). `ComposedSession` holds the
+  overlay; the delta file is `AMICDLT1` + the base's content key + sector size + count +
+  (sector number, bytes) records, written beside and renamed. C interface:
+  `amicompose_finish` (apply the policy), `amicompose_save(kind, path)`. CLI: `amidisk compose
+  session` (prints the policy and file), `amidisk compose flatten DESC OUT [--delta F]`.
+- Emulators with their own copy-on-write format use it for the delta: x5000-emu's run script
+  keeps a qcow2 overlay `<descriptor>.delta.qcow2` on the cached base with the key in
+  `<descriptor>.delta.qcow2.key` and refuses it when the key changed; `flat` runs on a session
+  qcow2 converted to `<descriptor>.flat.hdf` after QEMU exits.
 - `write-back`: open the session volume with the engine, list it and diff it against the merged
   tree (`ChangeAttributor`): created, modified (size/date/content hash), deleted, renamed (same
   content hash, one delete + one create), mkdir/rmdir, protection/comment/date changes. Each
@@ -213,6 +224,7 @@ Targets without links: the link is resolved (file copied) and reported.
   "version": 1,
   "disk": { "kind": "rdb", "size": "2G", "heads": 16, "sectors": 63, "image": "hdf" },
   "fixed_time": "2026-12-11T00:00:00Z",
+  "writes": { "session": "delta" },
   "partitions": [
     {
       "name": "DH0", "label": "Workbench", "dostype": "SFS\\2", "block_size": 512,
@@ -224,7 +236,7 @@ Targets without links: the link is resolved (file copied) and reported.
         { "name": "user",    "source": { "folder": "work/os-user" }, "writable": true,
           "on_delete": "whiteout" }
       ],
-      "writes": { "session": "delta", "commit": "none" }
+      "commit": "none"
     },
     {
       "name": "DH1", "label": "Games", "dostype": "NGF\\0", "size": "*",
@@ -305,7 +317,7 @@ emulator-facing and C++ only; a Python port can follow if needed.
 | C1 | descriptor, folder source (no sidecars), union, name rules, image builder for every target, CLI `plan`/`build`/`ls` | round-trip tests green for all targets |
 | C2 | sidecars (`.amimeta.json`, `.uaem`, `_UAEFSDB.___`), image and archive sources, links (Volume API extension), boot block, FSHD/LSEG | done: metadata of files and folders on all 15 targets (`Volume::mkdir_with`, `Volume::set_date` in every engine), soft links on NGFS/SFS (host symlinks, image layers; hard links and FFS/PFS3 links reported), archives through a scratch NGFS volume |
 | C3 | content key + cache, `ComposedDisk`, C ABI; x5000-emu: run script takes a descriptor | done: `content_key` (md5 of the normalised descriptor and a stat scan — sizes and dates, not contents, as make does; sidecars by hash), `build_cached` (build beside, then rename), `open_composed` (base read-only + `OverlayBlockDevice`), `amicompose.h` C interface, `amidisk compose image` (path on stdout); x5000-emu `run-x5000.sh -s X.amicompose.json` boots AmigaOS 4.1 FE composed from three layers; a cache hit over the 26 000-file tree takes 0.15 s. No eviction of old cache images yet |
-| C4 | session strategies `discard`/`delta`/`flat` | session tests green |
+| C4 | session strategies `discard`/`delta`/`flat` | done: disk-level `writes`, `ComposedSession`, delta file bound to the base key, flatten, C interface and CLI; x5000-emu: a delta (qcow2) kept across boots, refused on another base; flat written after exit and passing `amidisk check` |
 | C5 | change attributor + write-back + journal | write-back tests green |
 | C6 | quaesar-ng integration (hardfile from a descriptor) | quaesar-ng boots a composed disk |
 | C7 | YAML descriptors, FAT target (optional), performance work | — |

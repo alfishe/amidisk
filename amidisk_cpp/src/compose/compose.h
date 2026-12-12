@@ -17,6 +17,7 @@ namespace amidisk {
 class Volume;
 class DiskImage;
 class BlockDevice;
+class OverlayBlockDevice;
 }  // namespace amidisk
 
 namespace amidisk::compose {
@@ -75,6 +76,15 @@ struct DiskSpec {
     std::optional<int64_t> fixed_time;  // Unix seconds; every date the build writes
     std::vector<PartitionSpec> partitions;
     std::string base_dir;               // the descriptor's folder
+    std::string descriptor_path;        // the descriptor file ("" when parsed from text)
+
+    // What happens to the guest's writes after a session (phase C4).
+    enum class Session { Discard, Delta, Flat };
+    struct Writes {
+        Session session = Session::Discard;
+        std::string delta;              // default: <descriptor>.delta
+        std::string flat;               // default: <descriptor>.flat.hdf
+    } writes;
 };
 
 // Parse a descriptor (JSON text); paths are resolved against base_dir.
@@ -185,6 +195,38 @@ std::string build_cached(const DiskSpec& spec, const std::string& cache_dir = ""
 // never written.
 std::shared_ptr<amidisk::BlockDevice> open_composed(const DiskSpec& spec,
                                                     const std::string& cache_dir = "");
+
+// A session over a composed disk (phase C4): the cached base read-only,
+// the guest's writes in an overlay.  With writes.session "delta" an earlier
+// delta file is loaded at open -- only onto the base it was made for.
+class ComposedSession {
+public:
+    ComposedSession(const DiskSpec& spec, const std::string& cache_dir = "");
+    ~ComposedSession();
+
+    std::shared_ptr<amidisk::BlockDevice> device() const;
+    const std::string& key() const { return key_; }
+    const std::string& base_image() const { return base_; }
+    uint64_t restored_blocks() const { return restored_; }   // sectors from a delta
+    uint64_t dirty_blocks() const;
+
+    // The session's sectors (all of them, a loaded delta included).
+    void save_delta(const std::string& path) const;
+    // base + session as a new image
+    void flatten(const std::string& path) const;
+    // What writes.session says: discard, save the delta, or flatten.
+    // Returns the file written ("" for discard).
+    std::string finish();
+
+    std::string delta_path() const;
+    std::string flat_path() const;
+
+private:
+    DiskSpec spec_;
+    std::string key_, base_;
+    std::shared_ptr<amidisk::OverlayBlockDevice> overlay_;
+    uint64_t restored_ = 0;
+};
 
 // Glob on Amiga paths: '*' and '?' within a name, '**' across '/';
 // case folded as the rules say.
