@@ -3,11 +3,15 @@
 #include "compose/sidecar.h"
 
 #include "cli_util.h"
+#include "commands.h"
 #include "fs/volume.h"
 #include "image.h"
+#include "blkdev/blkdev.h"
 
 #include <algorithm>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <sys/stat.h>
 
 namespace amidisk::compose {
@@ -111,6 +115,32 @@ int64_t host_mtime(const stdfs::path& p) {
 #endif
 }
 
+// An Amiga stamp is local wall-clock time, carried as if it were UTC
+// [code: amidisk commands.cpp amiga_from_host_time / host_from_amiga_time].
+int64_t amiga_from_host(int64_t t) {
+    const std::time_t tt = static_cast<std::time_t>(t);
+    std::tm tm{};
+#ifdef _WIN32
+    if (localtime_s(&tm, &tt) != 0) return t;
+    return _mkgmtime(&tm);
+#else
+    if (!localtime_r(&tt, &tm)) return t;
+    return timegm(&tm);
+#endif
+}
+
+int64_t host_from_amiga(int64_t t) {
+    const std::time_t tt = static_cast<std::time_t>(t);
+    std::tm tm{};
+#ifdef _WIN32
+    if (gmtime_s(&tm, &tt) != 0) return t;
+#else
+    if (!gmtime_r(&tt, &tm)) return t;
+#endif
+    tm.tm_isdst = -1;
+    return std::mktime(&tm);
+}
+
 // Host files that never belong to an Amiga volume: metadata sidecars and
 // the host's own litter.
 bool service_file(const std::string& n) {
@@ -143,6 +173,11 @@ struct Ctx {
     UnionReport& report;
     int layer;
     std::string lname(int i) const { return part.layers[size_t(i)].name; }
+    int64_t host_time(int64_t t) const { return part.utc ? t : amiga_from_host(t); }
+    // archive layers come through amidisk's import, which made them local
+    int64_t staged_time(int64_t t) const {
+        return part.utc && !part.layers[size_t(layer)].archive.empty() ? host_from_amiga(t) : t;
+    }
     void note(const std::string& s) { report.lines.push_back(s); }
 };
 
@@ -260,7 +295,7 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
             }
             d->layer = ctx.layer;
             d->host_path = from_path(e.path());
-            d->mtime = meta.mtime ? *meta.mtime : host_mtime(e.path());
+            d->mtime = meta.mtime ? *meta.mtime : ctx.host_time(host_mtime(e.path()));
             d->protect = meta.protect.value_or(0);
             d->comment = meta.comment.value_or("");
             overlay(e.path(), *d, child_rel, ctx);
@@ -277,7 +312,7 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
             n->layer = ctx.layer;
             n->host_path = from_path(e.path());
             n->size = e.file_size(ec);
-            n->mtime = meta.mtime ? *meta.mtime : host_mtime(e.path());
+            n->mtime = meta.mtime ? *meta.mtime : ctx.host_time(host_mtime(e.path()));
             n->protect = meta.protect.value_or(0);
             n->comment = meta.comment.value_or("");
             n->softlink = meta.softlink.value_or("");
@@ -333,7 +368,7 @@ void overlay_image(Volume& vol, const std::string& src, Node& into, const std::s
             }
             d->layer = ctx.layer;
             d->src_path = src_path;
-            d->mtime = e.mtime_unix;
+            d->mtime = ctx.staged_time(e.mtime_unix);
             d->protect = e.protect;
             d->comment = e.comment_str();
             overlay_image(vol, src_path, *d, child_rel, ctx);
@@ -349,7 +384,7 @@ void overlay_image(Volume& vol, const std::string& src, Node& into, const std::s
             n->layer = ctx.layer;
             n->src_path = src_path;
             n->size = e.size;
-            n->mtime = e.mtime_unix;
+            n->mtime = ctx.staged_time(e.mtime_unix);
             n->protect = e.protect;
             n->comment = e.comment_str();
             into.children[key] = std::move(n);
@@ -374,24 +409,60 @@ void count(const Node& n, UnionReport& r) {
 struct Sources::Open {
     std::unique_ptr<DiskImage> image;
     Volume* volume = nullptr;
+    std::string stage;                  // a scratch image to remove
+    ~Open() {
+        image.reset();
+        std::error_code ec;
+        if (!stage.empty()) stdfs::remove(to_path(stage), ec);
+    }
 };
 
 Sources::Sources() = default;
 Sources::~Sources() = default;
 
+namespace {
+
+// An archive unpacked into a scratch NGFS volume (254-byte names, dates kept)
+// by the same code as `amidisk put`: tar, tar.gz, LHA, ZIP, 7z, RAR.
+std::string stage_archive(const LayerSpec& l, int layer) {
+    std::error_code ec;
+    stdfs::create_directories(to_path(l.stage_dir), ec);
+    const stdfs::path p = to_path(l.stage_dir) /
+                          ("stage-" + std::to_string(layer) + "-" +
+                           std::to_string(std::hash<std::string>{}(l.archive)) + ".hdf");
+    {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        if (!f) throw ComposeError("cannot create " + from_path(p));
+    }
+    stdfs::resize_file(p, 4ull << 30);               // sparse
+    auto vol = create_engine_for_dostype(open_blkdev(from_path(p), false), 0x4E474600u);
+    vol->format("Stage", 0x4E474600u);
+    vol->open();
+    if (!cli::put_archive(*vol, l.archive, ""))
+        throw ComposeError(l.archive + " is not an archive this build reads");
+    return from_path(p);
+}
+
+}  // namespace
+
 Volume& Sources::volume(int layer, const LayerSpec& l) {
     if (auto it = open_.find(layer); it != open_.end()) return *it->second->volume;
     auto o = std::make_unique<Open>();
     try {
-        o->image = DiskImage::open(l.image, true);
+        std::string path = l.image;
+        if (!l.archive.empty()) {
+            o->stage = stage_archive(l, layer);
+            path = o->stage;
+        }
+        o->image = DiskImage::open(path, true);
         VolumeRef* ref = o->image->get_volume(l.partition);
         if (!ref) throw ComposeError("no partition '" + l.partition + "'");
         o->volume = ref->mount();
         if (!o->volume) throw ComposeError("cannot mount " + ref->name());
     } catch (const ComposeError& e) {
-        throw ComposeError("layer " + l.name + ": " + l.image + ": " + e.what());
+        throw ComposeError("layer " + l.name + ": " + l.image + l.archive + ": " + e.what());
     } catch (const std::exception& e) {
-        throw ComposeError("layer " + l.name + ": " + l.image + ": " + e.what());
+        throw ComposeError("layer " + l.name + ": " + l.image + l.archive + ": " + e.what());
     }
     Volume& v = *o->volume;
     open_[layer] = std::move(o);
@@ -431,7 +502,7 @@ std::unique_ptr<Node> build_union(const PartitionSpec& part, const NameRules& ru
                 ctx.note("opaque " + part.name + ":" + amiga_to_utf8(o) + " (layer " + l.name + ")");
             }
         }
-        if (!l.image.empty()) {
+        if (!l.image.empty() || !l.archive.empty()) {
             Volume& vol = sources->volume(int(i), l);
             std::string from = utf8_to_amiga(l.from);
             while (!from.empty() && from.back() == '/') from.pop_back();

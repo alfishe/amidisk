@@ -32,6 +32,8 @@ struct LayerSpec {
     std::string folder;                 // host folder (absolute after parsing)
     std::string image;                  // or: an image file (HDF/ADF/VHD) ...
     std::string partition;              // ... and its partition (drive name, label, index; "" = first)
+    std::string archive;                // or: an archive (tar, tar.gz, LHA, ZIP, 7z, RAR),
+    std::string stage_dir;              //     unpacked into a scratch volume here
     std::string mount;                  // Amiga sub-path the layer lands in ("" = root)
     std::string from;                   // sub-path of the source taken ("" = all)
     std::vector<std::string> include;   // globs on Amiga paths relative to the partition root
@@ -49,6 +51,8 @@ struct PartitionSpec {
     bool bootable = false;
     int32_t boot_pri = 0;
     uint64_t size = 0;                  // bytes; 0 = the rest of the disk
+    bool utc = false;                   // host times taken as Amiga time ("timezone": "utc");
+                                        // default: local wall clock, as amidisk put/extract
     std::vector<LayerSpec> layers;
 };
 

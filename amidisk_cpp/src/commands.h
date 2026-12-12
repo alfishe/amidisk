@@ -7,7 +7,15 @@
 // The command set of the CLI. It mirrors amidisk_python/src/amidisk/cli.py:
 // same arguments, same behaviour, same exit codes. Every function returns the
 // process exit code and throws on errors that main() reports.
+namespace amidisk {
+class Volume;
+}
+
 namespace amidisk::cli {
+
+// Unpack an archive (tar, tar.gz, LHA, ZIP, 7z, RAR) into `vol` at `path`;
+// false when `src` is not an archive this build reads.
+bool put_archive(Volume& vol, const std::string& src, const std::string& path);
 
 struct CopyOptions {
     bool recursive = false;

@@ -294,7 +294,7 @@ std::string descriptor(const Target& t, const stdfs::path& base) {
     std::string disk = std::string(R"("disk":{"kind":")") + t.kind + "\"";
     if (*t.size) disk += std::string(R"(,"size":")") + t.size + "\"";
     disk += "}";
-    return std::string("{") + disk + R"(,"fixed_time":"2026-12-11T00:00:00Z","partitions":[{"name":"DH0","label":"Test","dostype":")" +
+    return std::string("{") + disk + R"(,"fixed_time":"2026-12-11T00:00:00Z","timezone":"utc","partitions":[{"name":"DH0","label":"Test","dostype":")" +
            std::string(t.dostype).replace(3, 1, "\\\\") + R"(","layers":[{"name":"a","source":{"folder":"a"}},{"name":"b","source":{"folder":"b"},"whiteout":["C/Gone"]}]}]})";
 }
 
@@ -599,4 +599,108 @@ TEST(ComposeUnion, IncludeMakesNoEmptyFolders) {
     EXPECT_EQ(m.count("deep"), 0u);
     EXPECT_EQ(m.count("drop/old"), 1u);
     EXPECT_EQ(m.count("drop/b"), 0u);
+}
+
+// ---- archive layers (phase C2, step 3) --------------------------------------
+
+namespace {
+
+// A minimal ustar archive: (name, content, is_dir), all with `mtime`.
+std::string make_tar(const std::vector<std::tuple<std::string, std::string, bool>>& items,
+                     int64_t mtime) {
+    std::string out;
+    auto octal = [](uint64_t v, size_t width) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "%0*llo", int(width - 1), static_cast<unsigned long long>(v));
+        return std::string(buf, width - 1) + '\0';
+    };
+    for (const auto& [name, data, dir] : items) {
+        std::string h(512, '\0');
+        h.replace(0, name.size(), name);
+        h.replace(100, 8, octal(dir ? 0755 : 0644, 8));
+        h.replace(108, 8, octal(0, 8));
+        h.replace(116, 8, octal(0, 8));
+        h.replace(124, 12, octal(dir ? 0 : data.size(), 12));
+        h.replace(136, 12, octal(uint64_t(mtime), 12));
+        h[156] = dir ? '5' : '0';
+        h.replace(257, 6, std::string("ustar\0", 6));
+        h.replace(263, 2, "00");
+        h.replace(148, 8, std::string(8, ' '));
+        unsigned sum = 0;
+        for (unsigned char c : h) sum += c;
+        h.replace(148, 8, octal(sum, 7) + ' ');
+        out += h;
+        if (!dir) {
+            out += data;
+            out += std::string((512 - data.size() % 512) % 512, '\0');
+        }
+    }
+    out += std::string(1024, '\0');
+    return out;
+}
+
+}  // namespace
+
+TEST(ComposeArchiveLayer, ATarIsALayer) {
+    const auto base = scratch("archive_tar");
+    std::ofstream(base / "games.tar", std::ios::binary)
+        << make_tar({{"Quake/", "", true},
+                     {"Quake/glquake", "binary", false},
+                     {"Quake/id1/pak0.pak", std::string(5000, 'P'), false},
+                     {"readme", "hello", false}},
+                    1600000000);
+    put(base / "over/Games/readme", "mine");
+    const DiskSpec spec = parse_descriptor(R"({"disk":{"size":"32M"},"timezone":"utc","partitions":[{"dostype":"SFS\\2",
+        "layers":[{"name":"games","source":{"archive":"games.tar"},"mount":"Games"},
+                  {"name":"over","source":{"folder":"over"}}]}]})",
+                                           from_path(base));
+    build_image(spec, from_path(base / "a.hdf"));
+    auto img = DiskImage::open(from_path(base / "a.hdf"), true);
+    Volume* v = img->get_volume("DH0")->mount();
+    std::map<std::string, std::string> got;
+    read_back(*v, "", got);
+    got.erase(".recycled");
+    const std::map<std::string, std::string> want = {
+        {"Games", "D"},          {"Games/Quake", "D"},     {"Games/Quake/glquake", "binary"},
+        {"Games/Quake/id1", "D"}, {"Games/Quake/id1/pak0.pak", summary(std::string(5000, 'P'))},
+        {"Games/readme", "mine"}};
+    EXPECT_EQ(got, want);
+    for (const auto& e : v->list_dir("Games/Quake"))
+        if (e.name_str() == "glquake") EXPECT_EQ(e.mtime_unix, 1600000000);
+    // the scratch volume is gone after the build
+    std::error_code ec;
+    size_t left = 0;
+    for (const auto& f : stdfs::directory_iterator(base / ".amicompose-cache", ec)) left += f.is_regular_file();
+    EXPECT_EQ(left, 0u);
+}
+
+TEST(ComposeArchiveLayer, NotAnArchiveIsAnError) {
+    const auto base = scratch("archive_bad");
+    put(base / "plain.txt", "just text");
+    const DiskSpec spec = parse_descriptor(R"({"disk":{"size":"8M"},"partitions":[{
+        "layers":[{"source":{"archive":"plain.txt"}}]}]})", from_path(base));
+    EXPECT_THROW(build_image(spec, from_path(base / "x.hdf")), ComposeError);
+}
+
+TEST(ComposeTime, LocalWallClockByDefaultAsAmidiskPut) {
+    const auto base = scratch("time_local");
+    put(base / "l/f", "x", 1700000000);
+    const DiskSpec spec = parse_descriptor(R"({"disk":{"size":"8M"},"partitions":[{
+        "layers":[{"source":{"folder":"l"}}]}]})", from_path(base));
+    build_image(spec, from_path(base / "t.hdf"));
+    auto img = DiskImage::open(from_path(base / "t.hdf"), true);
+    Volume* v = img->get_volume("DH0")->mount();
+    const std::time_t tt = 1700000000;
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &tt);
+    const int64_t want = _mkgmtime(&tm);
+#else
+    localtime_r(&tt, &tm);
+    const int64_t want = timegm(&tm);
+#endif
+    ASSERT_EQ(v->list_dir("").size(), 1u);
+    EXPECT_EQ(v->list_dir("")[0].mtime_unix, want);
+    EXPECT_THROW(parse_descriptor(R"({"timezone":"mars","disk":{"size":"8M"},"partitions":[{}]})", "/"),
+                 ComposeError);
 }

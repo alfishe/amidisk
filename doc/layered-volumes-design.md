@@ -1,6 +1,6 @@
 # Layered volumes — Amiga disk images composed from host folders
 
-**Status:** design v0.1 (2026-12-11). Implementation not started.
+**Status:** design v0.2 (2026-12-11). C1 done; C2 in progress (sidecars, image and archive layers done).
 
 **One line:** describe an Amiga disk (floppy, or an RDB hard disk with any number of
 partitions) as stacks of layers — host folders, existing images and archives — and get a
@@ -108,8 +108,11 @@ is cached (G6). Files are streamed from the sources (no temp copies).
   (`shadow`, default, or `error`), `writable` and `on_delete` (§6).
 - **image**: a partition of an existing image (`image: path`, `partition: DH0|index`) or an ADF,
   read through amidisk's engines; metadata comes from the file system itself.
-- **archive**: LHA/ZIP/TAR/7z/RAR through amidisk's archive readers; LHA keeps Amiga
-  protection bits and comments where the archive has them.
+- **archive**: TAR, tar.gz, LHA, ZIP, 7z, RAR, unpacked by the same code as `amidisk put`
+  (`cli::put_archive`) into a sparse scratch NGFS volume under `.amicompose-cache/` next to the
+  descriptor (254-byte names, dates kept), then read like an image layer; the scratch file is
+  removed after the build. Amiga protection bits and comments inside archives are not carried
+  yet (the archive readers do not report them).
 
 ### 3.3 Union rules
 
@@ -173,20 +176,24 @@ into a `UnionReport` (CLI `plan` prints it).
 
 | Format | Origin | Where | Carries |
 |--------|--------|-------|---------|
-| `_UAEFSDB.___` | WinUAE `filesys` | one per directory, 600-byte records | Amiga name (non-host-safe names), protection, comment |
-| `*.uaem` | FS-UAE / Amiberry | one text file per entry | protection string, date and time, comment |
+| `_UAEFSDB.___` | WinUAE `filesys` (generic `fsdb.cpp`) | one per directory, 600-byte records: valid(1) mode(4, BE) aname(257) nname(257) comment(81) | Amiga name (non-host-safe names), protection, comment. WinUAE on Windows keeps a different per-file NTFS stream (604/1632 bytes): not read |
+| `*.uaem` | FS-UAE / Amiberry | one text file per entry: `hsparwed YYYY-MM-DD HH:MM:SS.cc comment`, rwed letters = allowed (protection = flags ^ 0xF, FS-UAE `filesys_parse_mask`), date = Amiga time as UTC | protection string, date and time, comment |
 | `.amimeta.json` | this module | one per directory | protection, comment, date, link targets, explicit Amiga names |
 
-Precedence when several exist for one entry: `.amimeta.json`, then `.uaem`, then
-`_UAEFSDB.___`. Sidecars are never part of the merged tree. Written back (§3.6) only to
+Precedence, field by field, when several exist for one entry: `.amimeta.json`, then `.uaem`,
+then `_UAEFSDB.___`. `.amimeta.json`: `{"entries": {"<host name>": {"name", "protect"
+(hsparwed string or number), "comment", "date" (ISO UTC or Unix seconds), "softlink"}}}`. Sidecars are never part of the merged tree. Written back (§3.6) only to
 `.amimeta.json`, plus `.uaem` when the layer asks for it (`sidecar: uaem`), so FS-UAE and
 Amiberry see the same attributes.
 
 ### 4.2 Defaults without a sidecar
 
-Protection `----rwed` (0), comment empty, date = host mtime (UTC; the Amiga file systems store
-local time — the descriptor's `timezone` decides, default UTC like UAE), the archive bit as the
-target's default. Host names the Amiga cannot hold are mapped with the UAE `%xx` escaping in
+Protection `----rwed` (0), comment empty, date = host mtime converted as `amidisk put` and
+`amidisk extract` do: an Amiga stamp is local wall-clock time, so a host time becomes the local
+wall clock (`"timezone": "local"`, the default; a tree extracted with `amidisk extract` keeps its
+Amiga dates through a compose). `"timezone": "utc"` takes host times as Amiga times and undoes
+the local conversion of archive imports: builds that do not depend on the machine's time zone.
+Dates from sidecars are Amiga times already and are never converted. Host names the Amiga cannot hold are mapped with the UAE `%xx` escaping in
 reverse when a sidecar is absent.
 
 ### 4.3 Links

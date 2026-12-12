@@ -683,6 +683,18 @@ std::string describe(const Candidate& c) { return amiga_to_utf8(c.describe()); }
 
 } // namespace
 
+// For libraries (compose): unpack an archive into `vol` at `path`; false when
+// `src` is not an archive this build reads.
+bool put_archive(Volume& vol, const std::string& src, const std::string& path) {
+    if (!TarExtractor::is_tar(src) && !starts_with_bytes(src, {0x1F, 0x8B}) &&
+        !create_archive_handler(src))
+        return false;
+    CopyOptions options;
+    options.bulk = true;
+    if (put_into(vol, src, path, options) != 0) throw std::runtime_error("cannot unpack " + src);
+    return true;
+}
+
 // ------------------------------------------------------------- info
 
 int cmd_info(const std::string& image, const std::string& volume, bool json, bool deep) {

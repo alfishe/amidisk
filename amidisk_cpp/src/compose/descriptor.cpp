@@ -116,12 +116,14 @@ LayerSpec parse_layer(const json& j, const std::string& where, const std::string
     l.name = str(j, "name", where);
     if (j.contains("source")) {
         const json& s = j["source"];
-        only_keys(s, {"folder", "image", "partition"}, where + ".source");
+        only_keys(s, {"folder", "image", "partition", "archive"}, where + ".source");
         l.folder = resolve(str(s, "folder", where + ".source"), base);
         l.image = resolve(str(s, "image", where + ".source"), base);
         l.partition = str(s, "partition", where + ".source");
-        if (l.folder.empty() == l.image.empty())
-            throw ComposeError(where + ".source: one of 'folder' or 'image' is required");
+        l.archive = resolve(str(s, "archive", where + ".source"), base);
+        l.stage_dir = from_path(to_path(base) / ".amicompose-cache");
+        if (int(!l.folder.empty()) + int(!l.image.empty()) + int(!l.archive.empty()) != 1)
+            throw ComposeError(where + ".source: one of 'folder', 'image' or 'archive' is required");
         if (!l.partition.empty() && l.image.empty())
             throw ComposeError(where + ".source: 'partition' goes with 'image'");
     }
@@ -135,7 +137,7 @@ LayerSpec parse_layer(const json& j, const std::string& where, const std::string
     if (c != "shadow" && c != "error") throw ComposeError(where + ".conflict: shadow or error");
     l.conflict_error = c == "error";
     if (l.name.empty()) {
-        const std::string src = !l.folder.empty() ? l.folder : l.image;
+        const std::string src = !l.folder.empty() ? l.folder : !l.image.empty() ? l.image : l.archive;
         l.name = src.empty() ? "layer" : from_path(to_path(src).filename());
     }
     return l;
@@ -150,7 +152,9 @@ DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_
     } catch (const json::parse_error& e) {
         throw ComposeError(std::string("descriptor: ") + e.what());
     }
-    only_keys(j, {"version", "disk", "fixed_time", "partitions"}, "descriptor");
+    only_keys(j, {"version", "disk", "fixed_time", "timezone", "partitions"}, "descriptor");
+    const std::string tz = str(j, "timezone", "descriptor", "local");
+    if (tz != "local" && tz != "utc") throw ComposeError("timezone: local or utc");
     if (j.value("version", 1) != 1) throw ComposeError("descriptor: only version 1 is known");
 
     DiskSpec d;
@@ -191,6 +195,7 @@ DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_
         p.bootable = pj.value("bootable", false);
         p.boot_pri = pj.value("bootpri", 0);
         p.size = size_of(pj, "size", where);
+        p.utc = tz == "utc";
         if (pj.contains("layers")) {
             if (!pj["layers"].is_array()) throw ComposeError(where + ".layers: a list is expected");
             int m = 0;
