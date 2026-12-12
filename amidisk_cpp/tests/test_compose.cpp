@@ -412,3 +412,108 @@ TEST(ComposeBuildRdb, RefusesToOverwrite) {
                                            from_path(base));
     EXPECT_THROW(build_image(spec, from_path(base / "x")), ComposeError);
 }
+
+// ---- sidecars (phase C2) ----------------------------------------------------
+
+#include "compose/sidecar.h"
+
+namespace {
+
+std::string uaefsdb_record(const std::string& aname, const std::string& nname, uint32_t mode,
+                           const std::string& comment) {
+    std::string r(600, '\0');
+    r[0] = 1;
+    r[1] = char(mode >> 24);
+    r[2] = char(mode >> 16);
+    r[3] = char(mode >> 8);
+    r[4] = char(mode);
+    r.replace(5, aname.size(), aname);
+    r.replace(5 + 257, nname.size(), nname);
+    r.replace(5 + 514, comment.size(), comment);
+    return r;
+}
+
+}  // namespace
+
+TEST(ComposeSidecar, UaemLines) {
+    // FS-UAE's own example (docs/hard-drives.md): "----rwed 2013-02-12 21:20:52.02 hello"
+    auto m = parse_uaem("----rwed 2013-02-12 21:20:52.02 hello\n");
+    ASSERT_TRUE(m);
+    EXPECT_EQ(*m->protect, 0u);
+    EXPECT_EQ(*m->mtime, 1360704052);
+    EXPECT_EQ(*m->comment, "hello");
+    m = parse_uaem("hsparw-- 2000-01-01 00:00:00.00 \n");
+    ASSERT_TRUE(m);
+    EXPECT_EQ(*m->protect, 0xF0u | 0x3u);       // h s p a set; e d denied
+    EXPECT_EQ(*m->comment, "");
+    EXPECT_FALSE(parse_uaem("rwed"));
+    EXPECT_FALSE(parse_uaem("xxxxxxxx 2000-01-01 00:00:00.00 x"));
+    for (uint32_t p : {0u, 0x40u, 0x0Fu, 0xF5u}) EXPECT_EQ(*protect_from_flags(flags_from_protect(p)), p);
+}
+
+TEST(ComposeSidecar, UaefsdbRecords) {
+    std::string db = uaefsdb_record("Grüße", "Gr__e", 0x41, "a comment") +
+                     std::string(600, '\0') +                       // a deleted record
+                     uaefsdb_record("x", "y", 0, "");
+    // aname is Latin-1 on the Amiga side
+    db.replace(5, 6, std::string("Gr\xFC\xDF" "e") + '\0');
+    const auto m = parse_uaefsdb(db);
+    ASSERT_EQ(m.size(), 2u);
+    EXPECT_EQ(*m.at("Gr__e").amiga_name, "Gr\xFC\xDF" "e");
+    EXPECT_EQ(*m.at("Gr__e").protect, 0x41u);
+    EXPECT_EQ(*m.at("Gr__e").comment, "a comment");
+    EXPECT_FALSE(m.at("y").comment);
+}
+
+TEST(ComposeSidecar, AmimetaAndPrecedence) {
+    const auto t = scratch("sidecar_prec");
+    put(t / "f", "x");
+    put(t / "f.uaem", "-s--rwed 2020-01-02 03:04:05.00 from uaem\n");
+    std::ofstream(t / ".amimeta.json") << R"({"entries": {"f": {"comment": "from amimeta"}}})";
+    std::ofstream(t / "_UAEFSDB.___", std::ios::binary) << uaefsdb_record("F-amiga", "f", 0x80, "from fsdb");
+    const auto metas = load_folder_meta(t);
+    const Meta& m = metas.at("f");
+    EXPECT_EQ(*m.comment, "from amimeta");              // amimeta wins
+    EXPECT_EQ(*m.protect, 0x40u);                       // then uaem
+    EXPECT_EQ(*m.mtime, 1577934245);
+    EXPECT_EQ(*m.amiga_name, "F-amiga");                // only the fsdb names it
+    EXPECT_THROW(parse_amimeta(R"({"entries": {"f": {"protect": "rwed"}}})", "x"), ComposeError);
+    EXPECT_THROW(parse_amimeta(R"({"entries": {"f": {"colour": 1}}})", "x"), ComposeError);
+}
+
+class ComposeMeta : public ::testing::TestWithParam<Target> {};
+
+TEST_P(ComposeMeta, MetadataSurvivesTheBuild) {
+    const Target& t = GetParam();
+    const auto base = scratch(std::string("meta_") + t.name);
+    put(base / "a/S/Startup-Sequence", "C:Dir\n");
+    put(base / "a/S/Startup-Sequence.uaem", "-s--rwed 2020-01-02 03:04:05.00 boot script\n");
+    put(base / "a/plain", "p");
+    put(base / "a/odd_name", "o");                     // named by the fsdb below
+    std::ofstream(base / "a/.amimeta.json")
+        << R"({"entries": {"plain": {"protect": "----rw-d", "comment": "no exec",)"
+           R"( "date": "2021-05-06T07:08:09Z"}}})";
+    std::ofstream(base / "a/_UAEFSDB.___", std::ios::binary)
+        << uaefsdb_record("Odd*Name", "odd_name", 0, "");
+    stdfs::create_directories(base / "b");            // the shared descriptor's upper layer
+    const DiskSpec spec = parse_descriptor(descriptor(t, base), from_path(base));
+    build_image(spec, from_path(base / "m.hdf"));
+    auto img = DiskImage::open(from_path(base / "m.hdf"), true);
+    Volume* v = img->get_volume(std::string(t.kind) == "rdb" ? "DH0" : "")->mount();
+    std::map<std::string, Entry> e;
+    for (const auto& x : v->list_dir("")) e[x.name_str()] = x;
+    for (const auto& x : v->list_dir("S")) e["S/" + x.name_str()] = x;
+    ASSERT_TRUE(e.count("S/Startup-Sequence"));
+    EXPECT_EQ(e["S/Startup-Sequence"].protect, 0x40u);
+    EXPECT_EQ(e["S/Startup-Sequence"].comment_str(), "boot script");
+    EXPECT_EQ(e["S/Startup-Sequence"].mtime_unix, 1577934245);
+    ASSERT_TRUE(e.count("plain"));
+    EXPECT_EQ(e["plain"].protect, 0x02u);              // e denied
+    EXPECT_EQ(e["plain"].comment_str(), "no exec");
+    EXPECT_EQ(e["plain"].mtime_unix, 1620284889);
+    EXPECT_TRUE(e.count("Odd*Name"));
+    EXPECT_FALSE(e.count("odd_name"));
+}
+
+INSTANTIATE_TEST_SUITE_P(AllTargets, ComposeMeta, ::testing::ValuesIn(kTargets),
+                         [](const auto& info) { return std::string(info.param.name); });

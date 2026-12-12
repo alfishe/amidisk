@@ -1,5 +1,6 @@
 #include "compose/compose.h"
 #include "compose/hostpath.h"
+#include "compose/sidecar.h"
 
 #include "cli_util.h"
 
@@ -196,10 +197,13 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
               [](const auto& a, const auto& b) { return a.path().filename() < b.path().filename(); });
 
     std::map<std::string, std::string> seen;           // key -> name, within this layer
+    const std::map<std::string, Meta> metas = load_folder_meta(dir);
     for (const auto& e : entries) {
         const std::string host_name = from_path(e.path().filename());
         if (service_file(host_name)) continue;
-        const std::string name = utf8_to_amiga(host_name);
+        Meta meta;
+        if (auto it = metas.find(host_name); it != metas.end()) meta = it->second;
+        const std::string name = meta.amiga_name ? *meta.amiga_name : utf8_to_amiga(host_name);
         const std::string shown = ctx.part.name + ":" + (rel.empty() ? "" : amiga_to_utf8(rel) + "/") + host_name;
         bool bad = name.find(':') != std::string::npos || name.find('/') != std::string::npos;
         for (unsigned char c : name) bad |= c < 0x20;
@@ -253,7 +257,9 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
             }
             d->layer = ctx.layer;
             d->host_path = from_path(e.path());
-            d->mtime = host_mtime(e.path());
+            d->mtime = meta.mtime ? *meta.mtime : host_mtime(e.path());
+            d->protect = meta.protect.value_or(0);
+            d->comment = meta.comment.value_or("");
             overlay(e.path(), *d, child_rel, ctx);
         } else {
             if (old) {
@@ -266,7 +272,10 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
             n->layer = ctx.layer;
             n->host_path = from_path(e.path());
             n->size = e.file_size(ec);
-            n->mtime = host_mtime(e.path());
+            n->mtime = meta.mtime ? *meta.mtime : host_mtime(e.path());
+            n->protect = meta.protect.value_or(0);
+            n->comment = meta.comment.value_or("");
+            n->softlink = meta.softlink.value_or("");
             into.children[key] = std::move(n);
         }
     }

@@ -86,6 +86,7 @@ struct Node {
     int64_t mtime = 0;                  // Unix seconds
     uint32_t protect = 0;
     std::string comment;
+    std::string softlink;               // a soft link to this target (Latin-1) when set
     int layer = -1;                     // index of the layer that supplied it
     std::map<std::string, std::unique_ptr<Node>> children;   // by NameRules::key
 

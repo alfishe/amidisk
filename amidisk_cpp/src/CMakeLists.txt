@@ -38,6 +38,7 @@ add_library(libamicompose STATIC
     compose/descriptor.cpp
     compose/union.cpp
     compose/build.cpp
+    compose/sidecar.cpp
 )
 target_link_libraries(libamicompose PUBLIC libamidisk)
 
