@@ -1,6 +1,6 @@
 # Layered volumes — Amiga disk images composed from host folders
 
-**Status:** design v0.3 (2026-12-11). C1 and C2 done (`amidisk compose plan|ls|build`).
+**Status:** design v0.4 (2026-12-11). C1, C2, C3 done (`amidisk compose plan|ls|build|image`, `amicompose.h`).
 
 **One line:** describe an Amiga disk (floppy, or an RDB hard disk with any number of
 partitions) as stacks of layers — host folders, existing images and archives — and get a
@@ -304,7 +304,7 @@ emulator-facing and C++ only; a Python port can follow if needed.
 |-------|---------|-----------|
 | C1 | descriptor, folder source (no sidecars), union, name rules, image builder for every target, CLI `plan`/`build`/`ls` | round-trip tests green for all targets |
 | C2 | sidecars (`.amimeta.json`, `.uaem`, `_UAEFSDB.___`), image and archive sources, links (Volume API extension), boot block, FSHD/LSEG | done: metadata of files and folders on all 15 targets (`Volume::mkdir_with`, `Volume::set_date` in every engine), soft links on NGFS/SFS (host symlinks, image layers; hard links and FFS/PFS3 links reported), archives through a scratch NGFS volume |
-| C3 | content key + cache, `ComposedDisk`, C ABI; x5000-emu: run script takes a descriptor | x5000-emu boots a composed OS 4.1 FE disk |
+| C3 | content key + cache, `ComposedDisk`, C ABI; x5000-emu: run script takes a descriptor | done: `content_key` (md5 of the normalised descriptor and a stat scan — sizes and dates, not contents, as make does; sidecars by hash), `build_cached` (build beside, then rename), `open_composed` (base read-only + `OverlayBlockDevice`), `amicompose.h` C interface, `amidisk compose image` (path on stdout); x5000-emu `run-x5000.sh -s X.amicompose.json` boots AmigaOS 4.1 FE composed from three layers; a cache hit over the 26 000-file tree takes 0.15 s. No eviction of old cache images yet |
 | C4 | session strategies `discard`/`delta`/`flat` | session tests green |
 | C5 | change attributor + write-back + journal | write-back tests green |
 | C6 | quaesar-ng integration (hardfile from a descriptor) | quaesar-ng boots a composed disk |

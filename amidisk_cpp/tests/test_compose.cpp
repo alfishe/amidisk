@@ -812,3 +812,127 @@ TEST(ComposeBoot, NoBootBlockOnOtherFileSystems) {
         "fs_driver":"x"}]})", from_path(base));
     EXPECT_THROW(build_image(single, from_path(base / "s2.hdf")), ComposeError);
 }
+
+// ---- cache, runtime, C interface (phase C3) ----------------------------------
+
+#include "blkdev/blkdev.h"
+#include "compose/amicompose.h"
+
+namespace {
+
+const char* kCacheDescriptor = R"({"disk":{"size":"16M"},"fixed_time":0,"timezone":"utc",
+    "partitions":[{"label":"Cache","dostype":"DOS\\3","layers":[{"source":{"folder":"l"}}]}]})";
+
+void write_descriptor(const stdfs::path& base, const std::string& text) {
+    std::ofstream(base / "d.amicompose.json") << text;
+}
+
+}  // namespace
+
+TEST(ComposeCache, TheKeyFollowsEveryInput) {
+    const auto base = scratch("cache_key");
+    put(base / "l/a", "aaaa", 1600000000);
+    put(base / "l/b.uaem", "----rwed 2020-01-01 00:00:00.00 one\n");
+    put(base / "l/b", "b", 1600000000);
+    write_descriptor(base, kCacheDescriptor);
+    const auto key = [&] { return content_key(load_descriptor(from_path(base / "d.amicompose.json"))); };
+    const std::string k0 = key();
+    EXPECT_EQ(k0.size(), 32u);
+    EXPECT_EQ(key(), k0);
+    put(base / "l/b.uaem", "----rwed 2020-01-01 00:00:00.00 two\n");   // same size, other text
+    const std::string k1 = key();
+    EXPECT_NE(k1, k0);
+    put(base / "l/a", "aaab", 1600000000);                              // same size and date
+    EXPECT_EQ(key(), k1) << "contents are not hashed: size and date stand for them";
+    put(base / "l/a", "aaaa", 1600000001);
+    EXPECT_NE(key(), k1);
+    const std::string k2 = key();
+    put(base / "l/new", "n", 1600000000);
+    EXPECT_NE(key(), k2);
+    const std::string k3 = key();
+    std::string d = kCacheDescriptor;
+    d.replace(d.find("Cache"), 5, "Other");
+    write_descriptor(base, d);
+    EXPECT_NE(key(), k3);
+}
+
+TEST(ComposeCache, BuildsOnceThenReuses) {
+    const auto base = scratch("cache_reuse");
+    put(base / "l/a", "aaaa", 1600000000);
+    write_descriptor(base, kCacheDescriptor);
+    const DiskSpec spec = load_descriptor(from_path(base / "d.amicompose.json"));
+    bool built = false;
+    const std::string p1 = build_cached(spec, "", {}, &built);
+    EXPECT_TRUE(built);
+    EXPECT_EQ(to_path(p1).parent_path(), base / ".amicompose-cache");
+    const auto t1 = stdfs::last_write_time(to_path(p1));
+    const std::string p2 = build_cached(spec, "", {}, &built);
+    EXPECT_FALSE(built);
+    EXPECT_EQ(p2, p1);
+    EXPECT_EQ(stdfs::last_write_time(to_path(p2)), t1);
+    put(base / "l/a", "aaaaa", 1600000000);
+    const std::string p3 = build_cached(load_descriptor(from_path(base / "d.amicompose.json")), "", {}, &built);
+    EXPECT_TRUE(built);
+    EXPECT_NE(p3, p1);
+    size_t tmps = 0;
+    for (const auto& f : stdfs::directory_iterator(base / ".amicompose-cache"))
+        tmps += from_path(f.path().filename()).find(".tmp-") != std::string::npos;
+    EXPECT_EQ(tmps, 0u);
+}
+
+TEST(ComposeRuntime, WritesStayInTheSession) {
+    const auto base = scratch("runtime");
+    put(base / "l/a", "aaaa", 1600000000);
+    write_descriptor(base, kCacheDescriptor);
+    const DiskSpec spec = load_descriptor(from_path(base / "d.amicompose.json"));
+    const std::string image = build_cached(spec);
+    const std::string before = slurp(to_path(image));
+    auto dev = open_composed(spec);
+    ASSERT_EQ(dev->size_bytes(), before.size());
+    std::vector<uint8_t> s(512);
+    dev->read(512 * 3, s);
+    EXPECT_TRUE(std::equal(s.begin(), s.end(), before.begin() + 512 * 3));
+    std::vector<uint8_t> w(1024, 0xA5);
+    dev->write(512 * 10, w);
+    std::vector<uint8_t> r(1024);
+    dev->read(512 * 10, r);
+    EXPECT_EQ(r, w);
+    dev->flush();
+    EXPECT_TRUE(slurp(to_path(image)) == before);       // the base never changes
+}
+
+TEST(ComposeCApi, ImageOpenReadWrite) {
+    const auto base = scratch("capi");
+    put(base / "l/a", "aaaa", 1600000000);
+    write_descriptor(base, kCacheDescriptor);
+    const std::string desc = from_path(base / "d.amicompose.json");
+    char path[1024], err[256];
+    ASSERT_EQ(amicompose_image(desc.c_str(), nullptr, path, sizeof path, err, sizeof err), 0) << err;
+    EXPECT_TRUE(stdfs::is_regular_file(to_path(path)));
+    amicompose_disk* d = amicompose_open(desc.c_str(), "", err, sizeof err);
+    ASSERT_NE(d, nullptr) << err;
+    EXPECT_EQ(amicompose_size(d), 16u << 20);
+    std::vector<uint8_t> b(512, 0x5A), r(512);
+    EXPECT_EQ(amicompose_write(d, 512 * 7, b.data(), b.size()), 0);
+    EXPECT_EQ(amicompose_read(d, 512 * 7, r.data(), r.size()), 0);
+    EXPECT_EQ(r, b);
+    EXPECT_EQ(amicompose_read(d, 100, r.data(), 512), -1);
+    EXPECT_NE(std::string(amicompose_last_error(d)), "");
+    EXPECT_EQ(amicompose_flush(d), 0);
+    amicompose_close(d);
+    EXPECT_EQ(amicompose_open((desc + ".missing").c_str(), nullptr, err, sizeof err), nullptr);
+    EXPECT_NE(std::string(err), "");
+}
+
+TEST(ComposeCache, TheKeyDoesNotDependOnTheWorkingFolder) {
+    const auto base = scratch("cache_cwd");
+    put(base / "l/sub/a", "aaaa", 1600000000);
+    write_descriptor(base, kCacheDescriptor);
+    const auto here = stdfs::current_path();
+    stdfs::current_path(base);
+    const std::string k1 = content_key(load_descriptor("d.amicompose.json"));
+    stdfs::current_path(base.parent_path());
+    const std::string k2 = content_key(load_descriptor(from_path(base.filename() / "d.amicompose.json")));
+    stdfs::current_path(here);
+    EXPECT_EQ(k1, k2);
+}

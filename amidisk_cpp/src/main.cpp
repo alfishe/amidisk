@@ -285,6 +285,16 @@ int run(int argc, char** argv) {
     c_ls->add_option("descriptor", descriptor, "descriptor file")->required();
     c_ls->add_option("-p,--partition", name, "partition (default: the first)");
     c_ls->callback([&] { action = [&] { return amidisk::compose::cmd_compose_ls(descriptor, name); }; });
+    std::string cache_dir;
+    bool quiet = false;
+    auto c_image = compose->add_subcommand(
+        "image", "print the cached image's path, building it when the inputs changed");
+    c_image->add_option("descriptor", descriptor, "descriptor file")->required();
+    c_image->add_option("--cache", cache_dir, "cache folder (default: .amicompose-cache beside it)");
+    c_image->add_flag("-q,--quiet", quiet, "print the path only");
+    c_image->callback([&] {
+        action = [&] { return amidisk::compose::cmd_compose_image(descriptor, cache_dir, quiet); };
+    });
     auto c_build = compose->add_subcommand("build", "build the image");
     c_build->add_option("descriptor", descriptor, "descriptor file")->required();
     c_build->add_option("image", out, "output image")->required();

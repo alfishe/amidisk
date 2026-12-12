@@ -72,4 +72,15 @@ int cmd_compose_build(const std::string& descriptor, const std::string& out, boo
     return 0;
 }
 
+int cmd_compose_image(const std::string& descriptor, const std::string& cache_dir, bool quiet) {
+    const DiskSpec d = load_descriptor(descriptor);
+    BuildOptions o;
+    if (!quiet) o.log = [](const std::string& s) { std::cerr << s << "\n"; };
+    bool built = false;
+    const std::string path = build_cached(d, cache_dir, o, &built);
+    if (!quiet) std::cerr << (built ? "built " : "cached ") << content_key(d) << "\n";
+    std::cout << path << "\n";         // stdout: the path only, for scripts
+    return 0;
+}
+
 }  // namespace amidisk::compose

@@ -39,6 +39,8 @@ add_library(libamicompose STATIC
     compose/union.cpp
     compose/build.cpp
     compose/sidecar.cpp
+    compose/cache.cpp
+    compose/c_api.cpp
 )
 target_link_libraries(libamicompose PUBLIC libamidisk)
 target_compile_definitions(libamicompose PRIVATE

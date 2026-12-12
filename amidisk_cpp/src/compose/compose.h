@@ -16,6 +16,7 @@
 namespace amidisk {
 class Volume;
 class DiskImage;
+class BlockDevice;
 }  // namespace amidisk
 
 namespace amidisk::compose {
@@ -163,6 +164,27 @@ struct BuildResult {
 
 BuildResult build_image(const DiskSpec& spec, const std::string& image_path,
                         const BuildOptions& options = {});
+
+// ---- cache and runtime (phase C3) ------------------------------------------
+
+// Bumped when a change of this module or the engines makes old builds stale.
+inline constexpr const char* kComposeFormat = "amicompose-1";
+
+// md5 of the normalised descriptor and of a scan of every input (folder
+// trees: paths, sizes, dates, sidecar contents; images, archives, boot
+// blocks, drivers: size and date).  Equal keys: equal images.
+std::string content_key(const DiskSpec& spec);
+
+// The base image for `spec` in cache_dir ("" = <descriptor folder>/.amicompose-cache),
+// built when no image with its key is there.  Returns the image path.
+std::string build_cached(const DiskSpec& spec, const std::string& cache_dir = "",
+                         const BuildOptions& options = {}, bool* built = nullptr);
+
+// The composed disk at run time: the cached base image, read-only, with the
+// guest's writes in a session layer (RAM, then a spill file); the base is
+// never written.
+std::shared_ptr<amidisk::BlockDevice> open_composed(const DiskSpec& spec,
+                                                    const std::string& cache_dir = "");
 
 // Glob on Amiga paths: '*' and '?' within a name, '**' across '/';
 // case folded as the rules say.
