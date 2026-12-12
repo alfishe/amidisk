@@ -309,6 +309,20 @@ int run(int argc, char** argv) {
             return amidisk::compose::cmd_compose_flatten(descriptor, out, delta_file, cache_dir);
         };
     });
+    std::string wb_image, wb_key;
+    bool wb_dry = false;
+    auto c_wb = compose->add_subcommand(
+        "writeback", "write the guest's changes back into the writable folder layers");
+    c_wb->add_option("descriptor", descriptor, "descriptor file")->required();
+    c_wb->add_option("--image", wb_image, "raw image of base + session (default: the descriptor's delta)");
+    c_wb->add_option("--key", wb_key, "content key of the base the --image session ran on");
+    c_wb->add_option("--cache", cache_dir, "cache folder");
+    c_wb->add_flag("-n,--dry-run", wb_dry, "print the plan only");
+    c_wb->callback([&] {
+        action = [&] {
+            return amidisk::compose::cmd_compose_writeback(descriptor, wb_image, wb_key, cache_dir, wb_dry);
+        };
+    });
     auto c_build = compose->add_subcommand("build", "build the image");
     c_build->add_option("descriptor", descriptor, "descriptor file")->required();
     c_build->add_option("image", out, "output image")->required();

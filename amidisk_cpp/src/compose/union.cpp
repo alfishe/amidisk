@@ -1,4 +1,5 @@
 #include "compose/compose.h"
+#include "compose/internal.h"
 #include "compose/hostpath.h"
 #include "compose/sidecar.h"
 
@@ -146,8 +147,6 @@ bool glob_match(const std::string& pattern, const std::string& path, const NameR
 
 // ---- folder scan + union ---------------------------------------------------
 
-namespace {
-
 int64_t host_mtime(const stdfs::path& p) {
 #ifdef _WIN32
     struct _stat64 st{};
@@ -190,7 +189,7 @@ int64_t host_from_amiga(int64_t t) {
 // the host's own litter.
 bool service_file(const std::string& n) {
     if (n == "_UAEFSDB.___" || n == ".amimeta.json" || n == ".DS_Store" || n == "Thumbs.db" ||
-        n == "desktop.ini")
+        n == "desktop.ini" || n == kWhiteoutFile || n == kTrashFolder)
         return true;
     if (n.size() > 5 && n.compare(n.size() - 5, 5, ".uaem") == 0) return true;
     if (n.rfind("._", 0) == 0) return true;               // AppleDouble
@@ -211,6 +210,23 @@ std::vector<std::string> split(const std::string& path) {
     if (!cur.empty()) out.push_back(cur);
     return out;
 }
+
+std::vector<std::string> whiteout_file(const stdfs::path& dir) {
+    std::vector<std::string> out;
+    std::ifstream in(dir / kWhiteoutFile);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::string p = utf8_to_amiga(line);
+        while (!p.empty() && p.front() == '/') p.erase(p.begin());
+        while (!p.empty() && p.back() == '/') p.pop_back();
+        if (!p.empty()) out.push_back(p);
+    }
+    return out;
+}
+
+namespace {
 
 struct Ctx {
     const PartitionSpec& part;
@@ -565,7 +581,13 @@ std::unique_ptr<Node> build_union(const PartitionSpec& part, const NameRules& ru
     for (size_t i = 0; i < part.layers.size(); ++i) {
         const LayerSpec& l = part.layers[i];
         Ctx ctx{part, rules, report, int(i)};
-        for (const auto& w : l.whiteout) {
+        std::vector<std::string> whiteouts = l.whiteout;
+        if (!l.folder.empty()) {
+            stdfs::path src = to_path(l.folder);
+            if (!l.from.empty()) src /= to_path(l.from);
+            for (auto& w : whiteout_file(src)) whiteouts.push_back(std::move(w));
+        }
+        for (const auto& w : whiteouts) {
             auto parts = split(w);
             if (parts.empty()) continue;
             const std::string last = parts.back();

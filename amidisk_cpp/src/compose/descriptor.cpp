@@ -110,7 +110,7 @@ std::string amiga_path(const std::string& utf8) {
 
 LayerSpec parse_layer(const json& j, const std::string& where, const std::string& base) {
     only_keys(j, {"name", "source", "mount", "from", "include", "exclude", "whiteout", "opaque",
-                  "conflict"},
+                  "conflict", "writable", "on_delete"},
               where);
     LayerSpec l;
     l.name = str(j, "name", where);
@@ -136,6 +136,20 @@ LayerSpec parse_layer(const json& j, const std::string& where, const std::string
     const std::string c = str(j, "conflict", where, "shadow");
     if (c != "shadow" && c != "error") throw ComposeError(where + ".conflict: shadow or error");
     l.conflict_error = c == "error";
+    if (j.contains("writable")) {
+        if (!j["writable"].is_boolean()) throw ComposeError(where + ".writable: true or false");
+        l.writable = j["writable"].get<bool>();
+    }
+    const std::string od = str(j, "on_delete", where, "whiteout");
+    if (od == "whiteout") l.on_delete = LayerSpec::OnDelete::Whiteout;
+    else if (od == "delete") l.on_delete = LayerSpec::OnDelete::Delete;
+    else if (od == "trash") l.on_delete = LayerSpec::OnDelete::Trash;
+    else if (od == "ignore") l.on_delete = LayerSpec::OnDelete::Ignore;
+    else throw ComposeError(where + ".on_delete: whiteout, delete, trash or ignore");
+    if (l.writable && l.folder.empty())
+        throw ComposeError(where + ".writable: only a folder layer can be written back");
+    if (l.writable && (!l.include.empty() || !l.exclude.empty()))
+        throw ComposeError(where + ".writable: a filtered layer (include/exclude) cannot be written back");
     if (l.name.empty()) {
         const std::string src = !l.folder.empty() ? l.folder : !l.image.empty() ? l.image : l.archive;
         l.name = src.empty() ? "layer" : from_path(to_path(src).filename());
@@ -181,7 +195,8 @@ DiskSpec parse_descriptor(const std::string& json_text, const std::string& base_
         if (ses == "discard") d.writes.session = DiskSpec::Session::Discard;
         else if (ses == "delta") d.writes.session = DiskSpec::Session::Delta;
         else if (ses == "flat") d.writes.session = DiskSpec::Session::Flat;
-        else throw ComposeError("writes.session: discard, delta or flat");
+        else if (ses == "writeback") d.writes.session = DiskSpec::Session::WriteBack;
+        else throw ComposeError("writes.session: discard, delta, flat or writeback");
         d.writes.delta = resolve(str(w, "delta", "writes"), base_dir);
         d.writes.flat = resolve(str(w, "flat", "writes"), base_dir);
     }

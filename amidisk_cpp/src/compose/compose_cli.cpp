@@ -2,12 +2,17 @@
 
 #include "compose/compose_cli.h"
 
+#include "blkdev/image_file.h"
 #include "cli_util.h"
 #include "compose/compose.h"
+#include "compose/hostpath.h"
 
+#include <filesystem>
 #include <iostream>
 
 namespace amidisk::compose {
+
+namespace stdfs = std::filesystem;
 
 namespace {
 
@@ -95,8 +100,41 @@ int cmd_compose_session(const std::string& descriptor) {
     case DiskSpec::Session::Flat:
         std::cout << "flat " << (d.writes.flat.empty() ? d.descriptor_path + ".flat.hdf" : d.writes.flat) << "\n";
         break;
+    case DiskSpec::Session::WriteBack:
+        std::cout << "writeback " << d.descriptor_path << ".writeback.log\n";
+        break;
     }
     return 0;
+}
+
+// The guest's changes into the writable layers: from the descriptor's delta
+// file, or from a raw image of base + session (an emulator's own overlay
+// flattened) made on the base `key` (default: the current inputs').
+int cmd_compose_writeback(const std::string& descriptor, const std::string& image, const std::string& key,
+                          const std::string& cache_dir, bool dry_run) {
+    DiskSpec d = load_descriptor(descriptor);
+    WritebackOptions o;
+    o.dry_run = dry_run;
+    o.journal = d.descriptor_path + ".writeback.log";
+    o.log = [](const std::string& s) { std::cout << s << "\n"; };
+    WritebackResult r;
+    if (!image.empty()) {
+        const stdfs::path dir = cache_dir.empty() ? to_path(d.base_dir) / ".amicompose-cache" : to_path(cache_dir);
+        const std::string base = from_path(dir / ((key.empty() ? content_key(d) : key) + ".hdf"));
+        r = write_back(d, base, std::make_shared<ImageFileBlkDev>(image, true), o);
+    } else {
+        d.writes.session = DiskSpec::Session::Delta;
+        ComposedSession s(d, cache_dir);
+        const std::string delta = s.delta_path();
+        if (s.restored_blocks() == 0) throw ComposeError("no session to write back: " + delta + " is missing or empty");
+        r = s.write_back(o);
+        if (!dry_run) {                 // the base it was made for is gone with the layers' change
+            stdfs::rename(to_path(delta), to_path(delta + ".written-back"));
+            std::cout << "the delta is kept as " << delta << ".written-back\n";
+        }
+    }
+    std::cout << (dry_run ? "would apply " : "applied ") << r.applied << ", skipped " << r.skipped << "\n";
+    return r.skipped ? 3 : 0;
 }
 
 int cmd_compose_flatten(const std::string& descriptor, const std::string& out,

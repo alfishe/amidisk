@@ -120,8 +120,17 @@ void ComposedSession::flatten(const std::string& path) const {
     out.close();
 }
 
+WritebackResult ComposedSession::write_back(const WritebackOptions& options) const {
+    WritebackOptions o = options;
+    if (o.journal.empty() && !spec_.descriptor_path.empty()) o.journal = spec_.descriptor_path + ".writeback.log";
+    return compose::write_back(spec_, base_, overlay_, o);
+}
+
 std::string ComposedSession::finish() {
     switch (spec_.writes.session) {
+    case DiskSpec::Session::WriteBack:
+        write_back();
+        return spec_.descriptor_path.empty() ? "" : spec_.descriptor_path + ".writeback.log";
     case DiskSpec::Session::Delta:
         save_delta(delta_path());
         return delta_path();

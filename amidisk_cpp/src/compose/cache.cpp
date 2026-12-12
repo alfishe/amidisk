@@ -41,7 +41,7 @@ void stat_line(std::ostringstream& o, const std::string& tag, const std::string&
 }
 
 bool sidecar_name(const std::string& n) {
-    return n == "_UAEFSDB.___" || n == ".amimeta.json" ||
+    return n == "_UAEFSDB.___" || n == ".amimeta.json" || n == ".amicompose-whiteout" ||
            (n.size() > 5 && n.compare(n.size() - 5, 5, ".uaem") == 0);
 }
 
@@ -63,6 +63,7 @@ void scan_folder(std::ostringstream& o, const stdfs::path& dir, const std::strin
     for (const auto& e : v) {
         const std::string n = from_path(e.path().filename());
         const std::string r = rel.empty() ? n : rel + "/" + n;
+        if (n == ".amicompose-trash") continue;
         if (e.is_symlink(ec)) {
             o << "L " << r << ' ' << from_path(stdfs::read_symlink(e.path(), ec)) << '\n';
         } else if (e.is_directory(ec)) {

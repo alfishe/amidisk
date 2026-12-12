@@ -3,6 +3,7 @@
 
 #include "compose/compose.h"
 #include "compose/hostpath.h"
+#include "compose/internal.h"
 
 #include "cli_util.h"
 #include "fs/volume.h"
@@ -1054,4 +1055,232 @@ TEST(ComposeCApi, FinishAndSave) {
     ASSERT_EQ(amicompose_read(d, 512 * 2000, r.data(), r.size()), 0);
     EXPECT_EQ(r, b);                                            // the delta came back
     amicompose_close(d);
+}
+
+// ---- write-back (phase C5) ----------------------------------------------------
+
+namespace {
+
+Volume* first_volume(DiskImage& img) {
+    VolumeRef* r = nullptr;
+    try {
+        r = img.get_volume("DH0");
+    } catch (const std::exception&) {
+        r = img.get_volume("");
+    }
+    return r ? r->mount() : nullptr;
+}
+
+// Everything the next build has to reproduce: kind, bits, comment, date, data.
+void full_tree(Volume& v, const std::string& at, std::map<std::string, std::string>& out) {
+    for (const auto& e : v.list_dir(at)) {
+        const std::string n = e.name_str();
+        if (at.empty() && (n == ".recycled" || n == ".restored")) continue;
+        const std::string p = at.empty() ? n : at + "/" + n;
+        std::string d = std::string(e.is_dir() ? "D" : e.is_link() ? "L" : "F") + " p" +
+                        std::to_string(e.protect) + " c'" + e.comment_str() + "' t" +
+                        std::to_string(e.mtime_unix);
+        if (e.is_dir()) {
+            full_tree(v, p, out);
+        } else if (e.is_link()) {
+            d += " -> " + read_softlink(v, p).value_or("?");
+        } else {
+            std::string data;
+            v.read_file(p, [&](std::span<const uint8_t> c) { data.append(c.begin(), c.end()); });
+            d += " " + summary(data);
+        }
+        out[p] = d;
+    }
+}
+
+std::map<std::string, std::string> full_tree_of(const std::string& image) {
+    auto img = DiskImage::open(image, true);
+    std::map<std::string, std::string> m;
+    full_tree(*first_volume(*img), "", m);
+    return m;
+}
+
+std::string wb_descriptor(const Target& t, const std::string& timezone, const std::string& on_delete) {
+    std::string disk = std::string(R"("disk":{"kind":")") + t.kind + "\"";
+    if (*t.size) disk += std::string(R"(,"size":")") + t.size + "\"";
+    disk += "}";
+    return std::string("{") + disk + R"(,"timezone":")" + timezone +
+           R"(","partitions":[{"name":"DH0","label":"Test","dostype":")" +
+           std::string(t.dostype).replace(3, 1, "\\\\") +
+           R"(","layers":[{"name":"base","source":{"folder":"base"}},{"name":"user","source":{"folder":"user"},"writable":true,"on_delete":")" +
+           on_delete + R"("}]}]})";
+}
+
+void wb_sources(const stdfs::path& base) {
+    put(base / "base/a", "lower a", 1700000000);
+    put(base / "base/dir/b", "lower b", 1700000100);
+    put(base / "base/dir/c", "lower c", 1700000200);
+    put(base / "base/both", "lower both", 1700000300);
+    put(base / "base/keep", "untouched", 1700000400);
+    put(base / "user/u", "own u", 1700000500);
+    put(base / "user/u2", "own u2", 1700000600);
+    put(base / "user/both", "own both", 1700000700);
+}
+
+std::span<const uint8_t> bytes(const std::string& s) {
+    return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+}  // namespace
+
+class ComposeWriteBack : public ::testing::TestWithParam<Target> {};
+
+// The acceptance test of the design (§7): a session, written back, then
+// built again, gives the session's tree -- names, kinds, bits, comments,
+// dates and data.
+TEST_P(ComposeWriteBack, RebuildEqualsTheSession) {
+    const Target& t = GetParam();
+    const auto base = scratch(std::string("writeback_") + t.name);
+    wb_sources(base);
+    write_descriptor(base, wb_descriptor(t, "utc", "whiteout"));
+    const std::string desc = from_path(base / "d.amicompose.json");
+    std::map<std::string, std::string> session_tree;
+    std::string big(100000, '\0');
+    for (size_t i = 0; i < big.size(); ++i) big[i] = char(i * 7 + i / 300);
+    {
+        ComposedSession s(load_descriptor(desc));
+        DiskImage img(s.device(), "", true);
+        Volume* v = first_volume(img);
+        ASSERT_NE(v, nullptr);
+        v->write_file("new", bytes("fresh"));
+        v->write_file("dir/new2", bytes("n2"));
+        v->write_file("a", bytes("changed a"));             // lower: copy-up
+        v->write_file("u", bytes("changed u"));             // own
+        v->write_file("big", bytes(big));
+        v->delete_path("dir/c");                            // lower: whiteout
+        v->delete_path("u2");                               // own only: removed
+        v->delete_path("both");                             // both: removed + whiteout
+        v->mkdir("nd");
+        v->write_file("nd/f", bytes("in nd"));
+        int64_t bdate = 0;
+        for (const auto& e : v->list_dir("dir"))
+            if (e.name_str() == "b") bdate = e.mtime_unix;
+        WriteParams wp;                                     // bits and comment only
+        wp.protect = 0x02;
+        wp.comment = "a comment";
+        wp.mtime = bdate;
+        v->delete_path("dir/b");
+        v->write_file("dir/b", bytes("lower b"), wp);
+        full_tree(*v, "", session_tree);
+        const WritebackResult r = s.write_back();
+        EXPECT_EQ(r.skipped, 0u);
+        for (const auto& l : r.plan) EXPECT_EQ(l.rfind("skip", 0), std::string::npos) << l;
+        EXPECT_GT(r.applied, 8u);
+    }
+    EXPECT_EQ(slurp(base / "base/a"), "lower a");           // read-only layers never change
+    EXPECT_TRUE(stdfs::exists(base / "base/dir/c"));
+    EXPECT_FALSE(stdfs::exists(base / "user/u2"));
+    EXPECT_EQ(slurp(base / "user/a"), "changed a");
+    EXPECT_TRUE(stdfs::exists(to_path(desc + ".writeback.log")));
+    const DiskSpec again = load_descriptor(desc);
+    const std::string image = build_cached(again);
+    EXPECT_EQ(full_tree_of(image), session_tree);
+    // nothing changed: nothing to write back
+    ComposedSession s2(again);
+    EXPECT_TRUE(s2.write_back().plan.empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(AllTargets, ComposeWriteBack, ::testing::ValuesIn(kTargets),
+                         [](const auto& info) { return std::string(info.param.name); });
+
+TEST(ComposeWriteBackRules, LocalTimeRoundTrip) {
+    const Target t{"FFS", "rdb", "DOS\\3", "16M"};
+    const auto base = scratch("writeback_local");
+    wb_sources(base);
+    write_descriptor(base, wb_descriptor(t, "local", "whiteout"));
+    const std::string desc = from_path(base / "d.amicompose.json");
+    std::map<std::string, std::string> session_tree;
+    {
+        ComposedSession s(load_descriptor(desc));
+        DiskImage img(s.device(), "", true);
+        Volume* v = first_volume(img);
+        v->write_file("dir/new", bytes("x"));
+        full_tree(*v, "", session_tree);
+        s.write_back();
+    }
+    EXPECT_EQ(full_tree_of(build_cached(load_descriptor(desc))), session_tree);
+}
+
+TEST(ComposeWriteBackRules, OnDeleteModes) {
+    const Target t{"SFS2", "rdb", "SFS\\2", "16M"};
+    for (const std::string mode : {"delete", "trash", "ignore"}) {
+        const auto base = scratch("writeback_ondelete_" + mode);
+        wb_sources(base);
+        write_descriptor(base, wb_descriptor(t, "utc", mode));
+        const std::string desc = from_path(base / "d.amicompose.json");
+        WritebackResult r;
+        {
+            ComposedSession s(load_descriptor(desc));
+            DiskImage img(s.device(), "", true);
+            Volume* v = first_volume(img);
+            v->delete_path("both");                         // own + lower
+            v->delete_path("dir/c");                        // lower only
+            r = s.write_back();
+        }
+        const auto tree = full_tree_of(build_cached(load_descriptor(desc)));
+        EXPECT_EQ(stdfs::exists(base / "user" / kWhiteoutFile), mode == "trash") << mode;
+        if (mode == "trash") {                              // own copy kept aside, lower ones hidden
+            EXPECT_EQ(slurp(base / "user" / kTrashFolder / "both"), "own both");
+            EXPECT_EQ(tree.count("both"), 0u);
+            EXPECT_EQ(tree.count("dir/c"), 0u);
+            EXPECT_EQ(tree.count("dir/b"), 1u);
+        } else if (mode == "ignore") {
+            EXPECT_EQ(r.skipped, 2u);
+            EXPECT_TRUE(stdfs::exists(base / "user/both"));
+            EXPECT_EQ(tree.count("both"), 1u);
+        } else {
+            EXPECT_FALSE(stdfs::exists(base / "user/both")) << mode;
+            EXPECT_EQ(tree.count("both"), 1u) << mode << ": the lower copy comes back";
+            EXPECT_EQ(tree.count("dir/c"), 1u) << mode;
+            EXPECT_NE(tree.at("both").find("lower both"), std::string::npos);
+        }
+    }
+}
+
+TEST(ComposeWriteBackRules, WhatTheLayerCannotHoldIsSkipped) {
+    const auto base = scratch("writeback_skip");
+    wb_sources(base);
+    put(base / "top/t", "top", 1700000000);
+    write_descriptor(base, R"({"disk":{"size":"16M"},"timezone":"utc","partitions":[{"name":"DH0","label":"T","dostype":"SFS\\0","layers":[
+        {"name":"base","source":{"folder":"base"}},
+        {"name":"user","source":{"folder":"user"},"mount":"dir","writable":true},
+        {"name":"top","source":{"folder":"top"}}]}]})");
+    const std::string desc = from_path(base / "d.amicompose.json");
+    ComposedSession s(load_descriptor(desc));
+    {
+        DiskImage img(s.device(), "", true);
+        Volume* v = first_volume(img);
+        v->write_file("t", bytes("guest"));                 // from the layer above
+        v->write_file("a", bytes("guest"));                 // outside the mount "dir"
+        v->write_file("dir/x", bytes("ok"));
+    }
+    WritebackOptions o;
+    o.dry_run = true;
+    const auto dry = s.write_back(o);
+    EXPECT_FALSE(stdfs::exists(base / "user/x"));           // a dry run writes nothing
+    const auto r = s.write_back();
+    EXPECT_EQ(r.plan, dry.plan);
+    EXPECT_EQ(slurp(base / "user/x"), "ok");
+    std::vector<std::string> skips;
+    for (const auto& l : r.plan)
+        if (l.rfind("skip", 0) == 0) skips.push_back(l);
+    ASSERT_EQ(skips.size(), 3u) << ::testing::PrintToString(r.plan);
+    EXPECT_NE(skips[0].find("DH0:a: outside the mount"), std::string::npos) << skips[0];
+    EXPECT_NE(skips[1].find("DH0:dir/: the mount folder"), std::string::npos) << skips[1];
+    EXPECT_NE(skips[2].find("DH0:t: layer top above"), std::string::npos) << skips[2];
+}
+
+TEST(ComposeWriteBackRules, ChangedLayersRefuse) {
+    const auto base = scratch("writeback_stale");
+    wb_sources(base);
+    write_descriptor(base, wb_descriptor(Target{"SFS0", "rdb", "SFS\\0", "16M"}, "utc", "whiteout"));
+    const std::string desc = from_path(base / "d.amicompose.json");
+    ComposedSession s(load_descriptor(desc));
+    put(base / "base/later", "changed on the host", 1700000000);
+    EXPECT_THROW(s.write_back(), ComposeError);
 }

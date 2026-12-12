@@ -1,6 +1,6 @@
 # Layered volumes — Amiga disk images composed from host folders
 
-**Status:** design v0.5 (2026-12-11). C1–C4 done (`amidisk compose plan|ls|build|image|session|flatten`, `amicompose.h`).
+**Status:** design v0.6 (2026-12-12). C1–C5 done (`amidisk compose plan|ls|build|image|session|flatten|writeback`, `amicompose.h`).
 
 **One line:** describe an Amiga disk (floppy, or an RDB hard disk with any number of
 partitions) as stacks of layers — host folders, existing images and archives — and get a
@@ -178,6 +178,33 @@ into a `UnionReport` (CLI `plan` prints it).
   layer's whiteout list), `delete`, `trash`, `ignore`; metadata into the layer's sidecar.
   A host file changed since the build is a conflict (`on_conflict`: `skip`, default, or
   `overwrite`). Every plan is printed before it is applied (`--dry-run`), and journaled.
+- Implemented (C5), with these decisions:
+  - The session is compared with the **base image**, not with the merged tree: both sides are
+    read by the same engine, so names, dates and bits compare exactly. The union only says which
+    layer supplied an entry. A file is *modified* when its size or date differs (every write
+    dates it), else a *meta* change (bits, comment, date only); a changed kind or name case is a
+    delete plus a create; renames are not detected (a delete plus a create).
+  - No per-file conflicts: write-back runs only while the content key of the current inputs
+    equals the session's base (the stem of the base image). Any host change since the build is
+    refused as a whole (`on_conflict` dropped).
+  - The partition's topmost `writable: true` layer takes everything (only folder layers without
+    include/exclude may be writable). Created/modified entries are copied into it (copy-up of
+    lower files and of the folders on the way). Bits, comment, a name the host cannot carry,
+    and a date the host cannot (links; local times the clock skips) go to the folder's
+    `.amimeta.json` -- all fields when a `.uaem`/`_UAEFSDB.___` speaks of the entry; dates
+    otherwise as host dates (files at once, folders last, deepest first).
+  - Deletions, `on_delete`: `whiteout` (default; own copy removed, a lower one listed in the
+    layer's `.amicompose-whiteout`, one partition path per line, read by the union),
+    `delete` (own copy only; a lower one comes back), `trash` (own copy moved to
+    `.amicompose-trash/`, lower ones whited out), `ignore`.
+  - Skipped and listed: partitions without a writable layer, paths outside the layer's mount,
+    the mount folder itself (its date comes from below), entries a layer above supplies.
+  - Every run appends its plan to `<descriptor>.writeback.log`; `--dry-run` prints it only.
+  - Surfaces: `write_back(spec, base, session_device)`, `ComposedSession::write_back`,
+    `"writes": {"session": "writeback"}` (`finish()`, `amicompose_finish`),
+    `amidisk compose writeback DESC [--image RAW --key KEY] [--dry-run]` (exit 3 when
+    something was skipped). x5000-emu's run script runs it after QEMU exits on a raw copy of
+    its session qcow2.
 
 ---
 
@@ -253,7 +280,7 @@ Implemented keys (C1/C2): top level `version`, `disk` {`kind`, `size`, `heads`, 
 `data/bootblocks/` — or a file; DOS\n volumes only), `fs_driver` (a path, or {`path`,
 `dostype`, `version` "M.R"}: embedded into the RDB as FSHD/LSEG), `layers`; layer `name`,
 `source` {`folder`} | {`image`, `partition`} | {`archive`}, `mount`, `from`, `include`, `exclude`,
-`whiteout`, `opaque`, `conflict`. `writable`, `on_delete` and `writes` come with C4/C5.
+`whiteout`, `opaque`, `conflict`, `writable`, `on_delete`; disk level: `writes`.
 
 `kind`: `adf` (`dd`/`hd`), `single` (RDB-less), `rdb`. `dostype` takes amidisk's names
 (`ffs-intl`, `pfs3`, `sfs`, `sfs2`, `ngfs`) or `DOS\3`-style strings or hex. Paths are relative
@@ -318,7 +345,7 @@ emulator-facing and C++ only; a Python port can follow if needed.
 | C2 | sidecars (`.amimeta.json`, `.uaem`, `_UAEFSDB.___`), image and archive sources, links (Volume API extension), boot block, FSHD/LSEG | done: metadata of files and folders on all 15 targets (`Volume::mkdir_with`, `Volume::set_date` in every engine), soft links on NGFS/SFS (host symlinks, image layers; hard links and FFS/PFS3 links reported), archives through a scratch NGFS volume |
 | C3 | content key + cache, `ComposedDisk`, C ABI; x5000-emu: run script takes a descriptor | done: `content_key` (md5 of the normalised descriptor and a stat scan — sizes and dates, not contents, as make does; sidecars by hash), `build_cached` (build beside, then rename), `open_composed` (base read-only + `OverlayBlockDevice`), `amicompose.h` C interface, `amidisk compose image` (path on stdout); x5000-emu `run-x5000.sh -s X.amicompose.json` boots AmigaOS 4.1 FE composed from three layers; a cache hit over the 26 000-file tree takes 0.15 s. No eviction of old cache images yet |
 | C4 | session strategies `discard`/`delta`/`flat` | done: disk-level `writes`, `ComposedSession`, delta file bound to the base key, flatten, C interface and CLI; x5000-emu: a delta (qcow2) kept across boots, refused on another base; flat written after exit and passing `amidisk check` |
-| C5 | change attributor + write-back + journal | write-back tests green |
+| C5 | change attributor + write-back + journal | done: on all 15 targets a session (create, modify, copy-up, delete own/lower/both, mkdir, bits+comment) written back and rebuilt equals the session (kinds, bits, comments, dates, data); a second write-back finds nothing; local time zone; on_delete modes; skips; a stale base refused |
 | C6 | quaesar-ng integration (hardfile from a descriptor) | quaesar-ng boots a composed disk |
 | C7 | YAML descriptors, FAT target (optional), performance work | — |
 

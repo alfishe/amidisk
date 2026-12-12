@@ -43,6 +43,10 @@ struct LayerSpec {
     std::vector<std::string> whiteout;  // paths removed from lower layers
     std::vector<std::string> opaque;    // directories whose lower content is hidden
     bool conflict_error = false;        // "conflict": "error" (default "shadow")
+    // phase C5: the guest's changes are written back into this folder layer
+    bool writable = false;
+    enum class OnDelete { Whiteout, Delete, Trash, Ignore };
+    OnDelete on_delete = OnDelete::Whiteout;
 };
 
 struct PartitionSpec {
@@ -79,7 +83,7 @@ struct DiskSpec {
     std::string descriptor_path;        // the descriptor file ("" when parsed from text)
 
     // What happens to the guest's writes after a session (phase C4).
-    enum class Session { Discard, Delta, Flat };
+    enum class Session { Discard, Delta, Flat, WriteBack };
     struct Writes {
         Session session = Session::Discard;
         std::string delta;              // default: <descriptor>.delta
@@ -199,6 +203,28 @@ std::shared_ptr<amidisk::BlockDevice> open_composed(const DiskSpec& spec,
 // A session over a composed disk (phase C4): the cached base read-only,
 // the guest's writes in an overlay.  With writes.session "delta" an earlier
 // delta file is loaded at open -- only onto the base it was made for.
+// ---- write-back (phase C5) --------------------------------------------------
+
+struct WritebackOptions {
+    bool dry_run = false;               // plan only
+    std::string journal;                // append the plan here ("" = none)
+    std::function<void(const std::string&)> log;
+};
+
+struct WritebackResult {
+    std::vector<std::string> plan;      // one line per operation, "skip ..." for those not applied
+    uint32_t applied = 0, skipped = 0;
+};
+
+// Write the guest's changes back into the writable folder layers: diff the
+// session (any device holding base + the guest's writes) against the base
+// image, attribute each change to its layer and apply it as file operations
+// in the partition's topmost writable layer (§3.6).  The base must be the
+// image of the current inputs (content_key equal): otherwise ComposeError.
+WritebackResult write_back(const DiskSpec& spec, const std::string& base_image,
+                           const std::shared_ptr<amidisk::BlockDevice>& session,
+                           const WritebackOptions& options = {});
+
 class ComposedSession {
 public:
     ComposedSession(const DiskSpec& spec, const std::string& cache_dir = "");
@@ -214,7 +240,9 @@ public:
     void save_delta(const std::string& path) const;
     // base + session as a new image
     void flatten(const std::string& path) const;
-    // What writes.session says: discard, save the delta, or flatten.
+    // The guest's changes into the writable layers (the key must still hold).
+    WritebackResult write_back(const WritebackOptions& options = {}) const;
+    // What writes.session says: discard, save the delta, flatten or write back.
     // Returns the file written ("" for discard).
     std::string finish();
 
