@@ -48,7 +48,8 @@ std::string join(const std::string& dir, const std::string& name) {
 
 // Directories breadth-first, then files, each level byte-wise by name: the
 // same inputs give the same block allocation.
-void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildOptions& o) {
+void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildOptions& o,
+          Sources& sources) {
     std::deque<std::pair<const Node*, std::string>> dirs{{&root, ""}};
     std::vector<std::pair<const Node*, std::string>> files;
     while (!dirs.empty()) {
@@ -70,7 +71,17 @@ void fill(Volume& vol, const Node& root, const PartitionSpec& part, const BuildO
         wp.protect = f->protect;
         wp.comment = f->comment;
         wp.mtime = f->mtime;
-        const auto data = read_host(f->host_path, f->size);
+        std::vector<uint8_t> data;
+        if (!f->src_path.empty()) {
+            Volume* src = sources.opened(f->layer);
+            if (!src) throw ComposeError(part.name + ": layer source not open");
+            data.reserve(f->size);
+            src->read_file(f->src_path, [&](std::span<const uint8_t> c) {
+                data.insert(data.end(), c.begin(), c.end());
+            });
+        } else {
+            data = read_host(f->host_path, f->size);
+        }
         try {
             vol.write_file(p, data, wp);
         } catch (const std::exception& e) {
@@ -89,10 +100,11 @@ void fill_partition(Volume& vol, const PartitionSpec& part, BuildResult& result,
     NameRules rules = NameRules::for_dos_type(part.dos_type);
     rules.max_len = std::min(rules.max_len, vol.name_limit());
     UnionReport report;
-    auto root = build_union(part, rules, report);
+    Sources sources;
+    auto root = build_union(part, rules, report, &sources);
     {
         BulkGuard bulk(vol.blkdev_ref());
-        fill(vol, *root, part, o);
+        fill(vol, *root, part, o, sources);
     }
     vol.open();     // reread what the bulk cache wrote
     if (o.check) {

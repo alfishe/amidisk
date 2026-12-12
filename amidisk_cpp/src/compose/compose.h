@@ -13,6 +13,11 @@
 #include <string>
 #include <vector>
 
+namespace amidisk {
+class Volume;
+class DiskImage;
+}  // namespace amidisk
+
 namespace amidisk::compose {
 
 class ComposeError : public std::runtime_error {
@@ -24,7 +29,9 @@ public:
 
 struct LayerSpec {
     std::string name;
-    std::string folder;                 // host folder (absolute after parsing); empty = no source
+    std::string folder;                 // host folder (absolute after parsing)
+    std::string image;                  // or: an image file (HDF/ADF/VHD) ...
+    std::string partition;              // ... and its partition (drive name, label, index; "" = first)
     std::string mount;                  // Amiga sub-path the layer lands in ("" = root)
     std::string from;                   // sub-path of the source taken ("" = all)
     std::vector<std::string> include;   // globs on Amiga paths relative to the partition root
@@ -88,6 +95,7 @@ struct Node {
     std::string comment;
     std::string softlink;               // a soft link to this target (Latin-1) when set
     int layer = -1;                     // index of the layer that supplied it
+    std::string src_path;               // image layers: the Amiga path in the source volume
     std::map<std::string, std::unique_ptr<Node>> children;   // by NameRules::key
 
     Node* child(const NameRules& rules, const std::string& name) const;
@@ -99,10 +107,23 @@ struct UnionReport {
     uint64_t bytes = 0;
 };
 
+// Image layers' open volumes, kept from the union to the build.
+class Sources {
+public:
+    Sources();
+    ~Sources();
+    Volume& volume(int layer, const LayerSpec& l);   // opens on first use
+    Volume* opened(int layer) const;
+
+private:
+    struct Open;
+    std::map<int, std::unique_ptr<Open>> open_;
+};
+
 // Merge a partition's layers (bottom first).  Throws ComposeError on an
 // error-policy conflict or an unreadable source.
 std::unique_ptr<Node> build_union(const PartitionSpec& part, const NameRules& rules,
-                                  UnionReport& report);
+                                  UnionReport& report, Sources* sources = nullptr);
 
 // Children in build order: byte-wise by Amiga name.
 std::vector<const Node*> ordered_children(const Node& dir);

@@ -116,9 +116,14 @@ LayerSpec parse_layer(const json& j, const std::string& where, const std::string
     l.name = str(j, "name", where);
     if (j.contains("source")) {
         const json& s = j["source"];
-        only_keys(s, {"folder"}, where + ".source");
+        only_keys(s, {"folder", "image", "partition"}, where + ".source");
         l.folder = resolve(str(s, "folder", where + ".source"), base);
-        if (l.folder.empty()) throw ComposeError(where + ".source: 'folder' is required");
+        l.image = resolve(str(s, "image", where + ".source"), base);
+        l.partition = str(s, "partition", where + ".source");
+        if (l.folder.empty() == l.image.empty())
+            throw ComposeError(where + ".source: one of 'folder' or 'image' is required");
+        if (!l.partition.empty() && l.image.empty())
+            throw ComposeError(where + ".source: 'partition' goes with 'image'");
     }
     l.mount = amiga_path(str(j, "mount", where));
     l.from = str(j, "from", where);
@@ -129,7 +134,10 @@ LayerSpec parse_layer(const json& j, const std::string& where, const std::string
     const std::string c = str(j, "conflict", where, "shadow");
     if (c != "shadow" && c != "error") throw ComposeError(where + ".conflict: shadow or error");
     l.conflict_error = c == "error";
-    if (l.name.empty()) l.name = l.folder.empty() ? "layer" : from_path(to_path(l.folder).filename());
+    if (l.name.empty()) {
+        const std::string src = !l.folder.empty() ? l.folder : l.image;
+        l.name = src.empty() ? "layer" : from_path(to_path(src).filename());
+    }
     return l;
 }
 

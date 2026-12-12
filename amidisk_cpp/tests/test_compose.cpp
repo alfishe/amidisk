@@ -517,3 +517,86 @@ TEST_P(ComposeMeta, MetadataSurvivesTheBuild) {
 
 INSTANTIATE_TEST_SUITE_P(AllTargets, ComposeMeta, ::testing::ValuesIn(kTargets),
                          [](const auto& info) { return std::string(info.param.name); });
+
+// ---- image layers (phase C2, step 2) ----------------------------------------
+
+class ComposeImageLayer : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(ComposeImageLayer, APartitionOfAnotherImageIsALayer) {
+    const std::string dostype = GetParam();
+    const auto base = scratch("imglayer_" + dostype.substr(0, 3) + dostype.substr(4));
+    // the source: PFS3 on an RDB disk, with metadata from sidecars
+    put(base / "src/Tools/Tool", "tool");
+    put(base / "src/Tools/Tool.uaem", "-s--rwed 2019-03-04 05:06:07.00 a tool\n");
+    put(base / "src/Tools/Old", "old");
+    put(base / "src/Docs/readme", "doc");
+    build_image(parse_descriptor(R"({"disk":{"size":"16M"},"partitions":[{"name":"SRC",
+        "label":"Src","dostype":"pfs3","layers":[{"source":{"folder":"src"}}]}]})",
+                                 from_path(base)),
+                from_path(base / "src.hdf"));
+    put(base / "over/Tools/Old", "new");
+    const std::string d = std::string(R"({"disk":{"size":"64M"},"partitions":[{"name":"DH0",
+        "label":"Dst","dostype":")") + dostype + R"(","layers":[
+        {"name":"img","source":{"image":"src.hdf","partition":"SRC"},"from":"Tools",
+         "mount":"C","exclude":["**/nothing"]},
+        {"name":"img2","source":{"image":"src.hdf"},"include":["Docs/**"]},
+        {"name":"over","source":{"folder":"over/Tools"},"mount":"C"}]}]})";
+    UnionReport rep;
+    const DiskSpec spec = parse_descriptor(d, from_path(base));
+    build_image(spec, from_path(base / "dst.hdf"));
+    auto img = DiskImage::open(from_path(base / "dst.hdf"), true);
+    Volume* v = img->get_volume("DH0")->mount();
+    std::map<std::string, std::string> got;
+    read_back(*v, "", got);
+    got.erase(".recycled");
+    got.erase(".restored");
+    const std::map<std::string, std::string> want = {
+        {"C", "D"}, {"C/Old", "new"}, {"C/Tool", "tool"}, {"Docs", "D"}, {"Docs/readme", "doc"}};
+    EXPECT_EQ(got, want);
+    for (const auto& e : v->list_dir("C")) {
+        if (e.name_str() != "Tool") continue;
+        EXPECT_EQ(e.protect, 0x40u);
+        EXPECT_EQ(e.comment_str(), "a tool");
+        EXPECT_EQ(e.mtime_unix, 1551675967);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Targets, ComposeImageLayer,
+                         ::testing::Values("DOS\\\\3", "DOS\\\\7", "SFS\\\\2", "NGF\\\\0", "pfs3"),
+                         [](const auto& info) {
+                             std::string n = info.param;
+                             std::string out;
+                             for (char c : n) if (std::isalnum(static_cast<unsigned char>(c))) out += c;
+                             return out;
+                         });
+
+TEST(ComposeImageLayer, ABadImageIsAnError) {
+    const auto base = scratch("imglayer_bad");
+    put(base / "junk.hdf", std::string(4096, 'x'));
+    const DiskSpec spec = parse_descriptor(R"({"disk":{"size":"8M"},"partitions":[{
+        "layers":[{"source":{"image":"junk.hdf"}}]}]})", from_path(base));
+    UnionReport rep;
+    EXPECT_THROW(build_union(spec.partitions[0], NameRules::for_dos_type(0x444F5303), rep),
+                 ComposeError);
+    EXPECT_THROW(parse_descriptor(R"({"disk":{"size":"8M"},"partitions":[{
+        "layers":[{"source":{"folder":"a","image":"b"}}]}]})", "/"), ComposeError);
+}
+
+TEST(ComposeUnion, IncludeMakesNoEmptyFolders) {
+    const auto t = scratch("include_empty");
+    put(t / "l/keep/a", "a");
+    put(t / "l/drop/b", "b");
+    put(t / "l/deep/drop/c", "c");
+    put(t / "base/drop/old", "o");                     // a folder below stays as it is
+    LayerSpec l = folder("l", t / "l");
+    l.include = {"keep/**"};
+    UnionReport rep;
+    auto root = build_union(part_with({folder("base", t / "base"), l}),
+                            NameRules::for_dos_type(0x444F5303), rep);
+    std::map<std::string, std::string> m;
+    flat(*root, "", m);
+    EXPECT_EQ(m.count("keep/a"), 1u);
+    EXPECT_EQ(m.count("deep"), 0u);
+    EXPECT_EQ(m.count("drop/old"), 1u);
+    EXPECT_EQ(m.count("drop/b"), 0u);
+}

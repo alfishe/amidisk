@@ -3,6 +3,8 @@
 #include "compose/sidecar.h"
 
 #include "cli_util.h"
+#include "fs/volume.h"
+#include "image.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -248,6 +250,7 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
                 old = nullptr;
             }
             Node* d = old;
+            const bool created = !d;
             if (!d) {
                 auto n = std::make_unique<Node>();
                 n->name = name;
@@ -261,6 +264,8 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
             d->protect = meta.protect.value_or(0);
             d->comment = meta.comment.value_or("");
             overlay(e.path(), *d, child_rel, ctx);
+            // a folder only walked for an include filter that took nothing from it
+            if (created && !l.include.empty() && d->children.empty()) into.children.erase(key);
         } else {
             if (old) {
                 ctx.note(std::string(old->is_dir ? "replace " : "shadow ") + shown + " (layer " +
@@ -281,6 +286,77 @@ void overlay(const stdfs::path& dir, Node& into, const std::string& rel, Ctx& ct
     }
 }
 
+// Overlay directory `src` of an image volume onto merged directory `into`.
+void overlay_image(Volume& vol, const std::string& src, Node& into, const std::string& rel,
+                   Ctx& ctx) {
+    const LayerSpec& l = ctx.part.layers[size_t(ctx.layer)];
+    std::vector<Entry> entries = vol.list_dir(src);
+    std::sort(entries.begin(), entries.end(),
+              [](const Entry& a, const Entry& b) { return a.name < b.name; });
+    for (const Entry& e : entries) {
+        const std::string name = e.name_str();
+        const std::string src_path = src.empty() ? name : src + "/" + name;
+        const std::string shown = ctx.part.name + ":" + amiga_to_utf8(rel.empty() ? name : rel + "/" + name);
+        if (src.empty() && e.is_dir() && (name == ".recycled" || name == ".restored")) continue;
+        if (e.is_link()) {
+            ctx.note("skip " + shown + ": a link (layer " + l.name + ")");
+            continue;
+        }
+        if (name.size() > ctx.rules.max_len) {
+            ctx.note("skip " + shown + ": longer than " + std::to_string(ctx.rules.max_len) + " bytes");
+            continue;
+        }
+        const std::string key = ctx.rules.key(name);
+        if (rel.empty() && std::any_of(ctx.rules.reserved.begin(), ctx.rules.reserved.end(),
+                                       [&](const std::string& r) { return ctx.rules.key(r) == key; })) {
+            ctx.note("skip " + shown + ": the file system makes its own");
+            continue;
+        }
+        const std::string child_rel = rel.empty() ? name : rel + "/" + name;
+        if (!included(l, child_rel, e.is_dir(), ctx.rules)) continue;
+        Node* old = into.child(ctx.rules, name);
+        if (e.is_dir()) {
+            if (old && !old->is_dir) {
+                ctx.note("replace " + shown + " (a file of layer " + ctx.lname(old->layer) +
+                         ") with a directory");
+                into.children.erase(key);
+                old = nullptr;
+            }
+            Node* d = old;
+            const bool created = !d;
+            if (!d) {
+                auto n = std::make_unique<Node>();
+                n->name = name;
+                n->is_dir = true;
+                d = n.get();
+                into.children[key] = std::move(n);
+            }
+            d->layer = ctx.layer;
+            d->src_path = src_path;
+            d->mtime = e.mtime_unix;
+            d->protect = e.protect;
+            d->comment = e.comment_str();
+            overlay_image(vol, src_path, *d, child_rel, ctx);
+            if (created && !l.include.empty() && d->children.empty()) into.children.erase(key);
+        } else {
+            if (old) {
+                ctx.note(std::string(old->is_dir ? "replace " : "shadow ") + shown + " (layer " +
+                         l.name + " over " + ctx.lname(old->layer) + ")");
+                into.children.erase(key);
+            }
+            auto n = std::make_unique<Node>();
+            n->name = name;
+            n->layer = ctx.layer;
+            n->src_path = src_path;
+            n->size = e.size;
+            n->mtime = e.mtime_unix;
+            n->protect = e.protect;
+            n->comment = e.comment_str();
+            into.children[key] = std::move(n);
+        }
+    }
+}
+
 void count(const Node& n, UnionReport& r) {
     for (const auto& [k, c] : n.children) {
         if (c->is_dir) {
@@ -295,8 +371,42 @@ void count(const Node& n, UnionReport& r) {
 
 }  // namespace
 
+struct Sources::Open {
+    std::unique_ptr<DiskImage> image;
+    Volume* volume = nullptr;
+};
+
+Sources::Sources() = default;
+Sources::~Sources() = default;
+
+Volume& Sources::volume(int layer, const LayerSpec& l) {
+    if (auto it = open_.find(layer); it != open_.end()) return *it->second->volume;
+    auto o = std::make_unique<Open>();
+    try {
+        o->image = DiskImage::open(l.image, true);
+        VolumeRef* ref = o->image->get_volume(l.partition);
+        if (!ref) throw ComposeError("no partition '" + l.partition + "'");
+        o->volume = ref->mount();
+        if (!o->volume) throw ComposeError("cannot mount " + ref->name());
+    } catch (const ComposeError& e) {
+        throw ComposeError("layer " + l.name + ": " + l.image + ": " + e.what());
+    } catch (const std::exception& e) {
+        throw ComposeError("layer " + l.name + ": " + l.image + ": " + e.what());
+    }
+    Volume& v = *o->volume;
+    open_[layer] = std::move(o);
+    return v;
+}
+
+Volume* Sources::opened(int layer) const {
+    auto it = open_.find(layer);
+    return it == open_.end() ? nullptr : it->second->volume;
+}
+
 std::unique_ptr<Node> build_union(const PartitionSpec& part, const NameRules& rules,
-                                  UnionReport& report) {
+                                  UnionReport& report, Sources* sources) {
+    Sources local;
+    if (!sources) sources = &local;
     auto root = std::make_unique<Node>();
     root->is_dir = true;
     for (size_t i = 0; i < part.layers.size(); ++i) {
@@ -320,6 +430,14 @@ std::unique_ptr<Node> build_union(const PartitionSpec& part, const NameRules& ru
                 d->children.clear();
                 ctx.note("opaque " + part.name + ":" + amiga_to_utf8(o) + " (layer " + l.name + ")");
             }
+        }
+        if (!l.image.empty()) {
+            Volume& vol = sources->volume(int(i), l);
+            std::string from = utf8_to_amiga(l.from);
+            while (!from.empty() && from.back() == '/') from.pop_back();
+            Node* at = ensure_dir(*root, split(l.mount), ctx);
+            overlay_image(vol, from, *at, l.mount, ctx);
+            continue;
         }
         if (l.folder.empty()) continue;
         stdfs::path src = to_path(l.folder);
