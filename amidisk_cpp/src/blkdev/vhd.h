@@ -1,43 +1,37 @@
 #pragma once
 
-#include "blkdev.h"
-#include <fstream>
-#include <string>
-#include <vector>
+#include "container.h"
 
 namespace amidisk {
 
-class VHDBlkDev : public BlockDevice {
+// VHD (Virtual PC / Hyper-V version 1): fixed and dynamic images read and
+// write, differencing images read-only.
+class VHDBlkDev : public BlockMappedBlkDev {
 public:
-    VHDBlkDev(const std::string& path, bool read_only = true);
-    ~VHDBlkDev() override;
-
-    Geometry geometry() const override;
-    uint32_t sector_size() const override;
-    uint64_t size_bytes() const override;
-    
-    void read(uint64_t offset, std::span<uint8_t> buffer) const override;
-    void write(uint64_t offset, std::span<const uint8_t> buffer) override;
-    void flush() override;
-    void close() override;
+    VHDBlkDev(const std::string& path, bool read_only = true, const BackingOpener& opener = {});
 
     DeviceKind kind() const override { return DeviceKind::Vhd; }
-    bool is_read_only() const override { return read_only_; }
+    std::string container() const override { return "vhd"; }
+    std::string describe() const override;
+
+protected:
+    Place map(uint64_t index) const override;
+    void allocate(uint64_t index, std::span<const uint8_t> block) override;
+    void pread(uint64_t off, std::span<uint8_t> out) const override;
+    void pwrite(uint64_t off, std::span<const uint8_t> data) override;
 
 private:
-    std::string path_;
-    bool read_only_;
-    uint32_t disk_type_;
-    uint64_t current_size_;
-    uint64_t num_blocks_;
-    mutable std::fstream file_;
+    void parse_dynamic(const BackingOpener& opener);
+    void open_parent(std::span<const uint8_t> dyn, const BackingOpener& opener);
+    void pread_diff(uint64_t off, std::span<uint8_t> out) const;
+    void mark_written(uint64_t index, uint64_t start, uint64_t end);
 
-    // For dynamic VHDs
-    uint32_t dyn_block_size_;
-    uint32_t bitmap_secs_;
+    uint32_t disk_type_ = 0;
+    Bytes footer_;
+    uint64_t footer_at_ = 0;
+    uint64_t table_offset_ = 0;
+    uint32_t bitmap_secs_ = 0;
     std::vector<uint32_t> bat_;
-
-    void parse_dynamic(std::span<const uint8_t> footer);
 };
 
 } // namespace amidisk

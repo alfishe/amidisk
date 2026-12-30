@@ -166,7 +166,7 @@ def snapshot_host(root):
             # images are compared by content; the RDB backup holds raw
             # volume blocks with their creation times
             if rel.startswith(("drivers", "many", "pieces", "large", "toobig",
-                               "packed.", "seven.7z")) or name.endswith((".hdf", ".adf")) or name == "old.bin":
+                               "packed.", "seven.7z", "containers")) or name.endswith((".hdf", ".adf")) or name == "old.bin":
                 continue
             with open(path, "rb") as fh:
                 digest = hashlib.sha1(fh.read()).hexdigest()
@@ -559,6 +559,107 @@ class Disks(CliParity):
 
         self.assertEqual(commands([os.path.abspath(CPP)]),
                          commands([sys.executable, "-m", "amidisk"]))
+
+
+class ContainerImages(CliParity):
+    """The images of data/test/containers with both tools."""
+
+    WRITABLE = ("zlib.qcow2", "zstd.qcow2", "overlay.qcow2", "dynamic.vhd", "dynamic.vdi",
+                "sparse.vmdk")
+    READ_ONLY = ("stream.vmdk", "dynamic.vhdx", "v1.qcow", "disk.chd")
+
+    @staticmethod
+    def unpack(root):
+        source = os.path.join(REPO, "data", "test", "containers")
+        target = os.path.join(root, "containers")
+        os.makedirs(target)
+        for name in os.listdir(source):
+            with gzip.open(os.path.join(source, name)) as fh:
+                data = fh.read()
+            with open(os.path.join(target, name[:-3]), "wb") as fh:
+                fh.write(data)
+        with open(os.path.join(REPO, "data", "test", "ffs-intl-amidisk.adf"), "rb") as fh:
+            data = fh.read()
+        with open(os.path.join(target, "floppy.adz"), "wb") as fh:
+            fh.write(gzip.compress(data, mtime=0))
+        with open(os.path.join(target, "zlib.qcow2"), "rb") as fh:
+            data = fh.read()
+        with open(os.path.join(target, "cut.qcow2"), "wb") as fh:
+            fh.write(data[: len(data) // 2])
+        with open(os.path.join(target, "unknown.qcow2"), "wb") as fh:
+            fh.write(data[:4] + b"\0\0\0\x09" + data[8:])
+        with open(os.path.join(target, "dynamic.vhdx"), "rb") as fh:
+            data = bytearray(fh.read())
+        for at in (64 << 10, 128 << 10):    # a log identifier, with a valid checksum
+            data[at + 48 : at + 64] = b"L" * 16
+            data[at + 4 : at + 8] = bytes(4)
+            crc = 0xFFFFFFFF
+            for byte in data[at : at + 4096]:
+                crc ^= byte
+                for _ in range(8):
+                    crc = crc >> 1 ^ (0x82F63B78 if crc & 1 else 0)
+            data[at + 4 : at + 8] = (crc ^ 0xFFFFFFFF).to_bytes(4, "little")
+        with open(os.path.join(target, "log.vhdx"), "wb") as fh:
+            fh.write(data)
+        with open(os.path.join(target, "other.img"), "wb") as fh:
+            fh.write(b"QED\0" + bytes(4092))
+
+    def check_all(self, steps, images):
+        results = self.compare([self.unpack] + [s.split("|") for s in steps], images, rdb=False)
+        return results
+
+    def test_write(self):
+        for name in self.WRITABLE:
+            with self.subTest(name):
+                image = "containers/" + name
+                d = image + ":DH0"
+                results = self.check_all([
+                    "info|" + image, "info|" + d, "ls|" + d,
+                    "cat|%s/docs/hello.txt" % d,
+                    "put|big.bin|%s/docs/big" % d,
+                    "put|-r|--bulk|tree|%s/tree" % d,
+                    "extract|%s/docs/big|back" % d,
+                    "rm|%s/noise" % d,
+                    "mv|%s/docs/big|%s/big2" % (d, d),
+                    "check|--deep|" + image,
+                    "format|%s:DH1|New|--dostype|sfs" % image,
+                    "cp|-r|%s/docs|%s:DH1/docs" % (d, image),
+                    "part-del|%s|DH1" % image,
+                    "repair|%s|DH0" % image,
+                    "part-del|%s|DH1|--write" % image,
+                    "info|" + image,
+                ], [image, "containers/disk.hdf"])
+                failed = [r for r in results if r[2]]
+                self.assertEqual(failed, [])
+                self.assertIn("format: ", results[0][3])
+
+    def test_read_only(self):
+        for name in self.READ_ONLY + ("all-modes.dms", "floppy.adz"):
+            with self.subTest(name):
+                image = "containers/" + name
+                floppy = name.endswith((".dms", ".adz"))
+                d = image + (":DF0" if floppy else ":DH0")
+                results = self.check_all([
+                    "info|" + image, "info|" + d, "ls|" + d, "check|" + image,
+                    "extract|-r|%s|out" % d, "put|hello.txt|%s/x" % d,
+                    "format|%s|X" % d, "rdb-init|--force|" + image,
+                ], [image])
+                self.assertEqual([r[2] for r in results], [0, 0, 0, 0, 0, 1, 1, 1])
+
+    def test_errors_are_the_same(self):
+        for name, command in (("cut.qcow2", "mkdir"), ("unknown.qcow2", "mkdir"),
+                              ("other.img", "mkdir"), ("disk.chd", "mkdir"),
+                              ("log.vhdx", "ls"), ("cut.qcow2", "ls")):
+            with self.subTest(name, command=command), tempfile.TemporaryDirectory() as root:
+                self.unpack(root)
+                texts = []
+                for tool in ([sys.executable, "-m", "amidisk"], [os.path.abspath(CPP)]):
+                    p = subprocess.run(tool + [command, "containers/%s:DH0/docs" % name], cwd=root,
+                                       env=ENV, capture_output=True, timeout=60)
+                    self.assertEqual(p.returncode, 1)
+                    texts.append(p.stderr.decode().replace("\r\n", "\n"))
+                self.assertTrue(texts[0].startswith("error: containers/" + name))
+                self.assertEqual(*texts)
 
 
 if __name__ == "__main__":

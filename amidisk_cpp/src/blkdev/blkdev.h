@@ -61,6 +61,10 @@ public:
     virtual uint64_t start_byte() const { return 0; }
 
     virtual DeviceKind kind() const = 0;
+    // Name of the image container, empty for anything else.
+    virtual std::string container() const { return ""; }
+    // One line about the container.
+    virtual std::string describe() const { return ""; }
     virtual bool is_read_only() const = 0;
 };
 

@@ -5,7 +5,7 @@
 # (for valgrind or compilers without libFuzzer).
 option(AMIDISK_FUZZ_REPLAY "Build fuzz targets as corpus replay programs" OFF)
 
-foreach(name fs image input)
+foreach(name fs image input container)
     add_executable(fuzz_${name} fuzz_${name}.cpp)
     target_link_libraries(fuzz_${name} PRIVATE libamidisk)
     if(AMIDISK_FUZZ_REPLAY)

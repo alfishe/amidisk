@@ -7,6 +7,7 @@ FetchContent_MakeAvailable(googletest)
 
 add_executable(amidisk_tests
     test_blkdev.cpp
+    test_containers.cpp
     test_rdb_write.cpp
     test_ffs.cpp
     test_ffs_modify.cpp

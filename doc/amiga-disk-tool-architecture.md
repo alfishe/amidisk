@@ -85,8 +85,8 @@ graph TD
     subgraph L1["Layer 1 — Block Device Layer"]
         BDEV[BlockDevice trait<br/>read/write/flush/geometry/lock]
         IMG[Image file backend<br/>HDF · ADF · raw img · sparse]
-        VHD[VHD backend]
-        COMP[Compressed backend<br/>gz · xz · zip read-through]
+        CONT[Image containers<br/>qcow2 · VHD · VDI · VMDK · VHDX · qcow · CHD]
+        COMP[Compressed images<br/>gzip · DMS, read-only]
         RAW[Raw physical device backend]
         CACHE[Write-back cache +<br/>copy-on-write overlay]
     end
@@ -124,7 +124,7 @@ graph TD
     HYB --> BDEV
 
     BDEV --> IMG
-    BDEV --> VHD
+    BDEV --> CONT
     BDEV --> COMP
     BDEV --> RAW
     BDEV --> CACHE
@@ -175,6 +175,7 @@ trait BlockDevice {
     fn flush(&mut self) -> Result<()>;
     fn lock_exclusive(&mut self) -> Result<LockGuard>;   // no-op for image files
     fn kind(&self) -> DeviceKind;          // Image | Vhd | Physical | Overlay
+    fn container(&self) -> String;         // "qcow2", "vhd", ...; empty for raw images
 }
 ```
 
@@ -184,6 +185,50 @@ Design points learned from prior art:
 2. **Geometry is advisory.** Derive CHS from the RDB when present (RDB is authoritative for the Amiga side); synthesize amitools-compatible geometry heuristics when creating new RDBs.
 3. **Sparse allocation** for new images (hst-imager does this by default; NTFS/APFS/ext4 all support it).
 4. **Copy-on-write overlay device**: every mutating session can be run against an overlay (journal file of dirty blocks) that is atomically committed to the base device only after verification. This single mechanism provides dry-run, crash safety, and undo.
+
+### 4.1.1 Image containers
+
+`open_blkdev()` asks `open_container()` (`amidisk/containers/` in Python,
+`blkdev/container.h` in C++) for a device with the content of the disk; only a
+file without any known signature becomes a raw image. The layers above see an
+ordinary `BlockDevice`. Both implementations have the same structure and the
+same messages.
+
+| Class | Task |
+|---|---|
+| `HostFile` | positional access to a host file; a read behind its end is an error (truncated image) |
+| `ContainerBlkDev` | range checks, splitting of large writes, access to the backing image |
+| `BlockMappedBlkDev` | formats that map blocks of a fixed size: VHD, VDI, VMDK extents, VHDX, qcow, CHD. A format supplies the mapping, the unpacking and the allocation of one block |
+| `Qcow2BlkDev` | own mapping because of subclusters, refcounts and snapshots |
+| `LruCache` / `Cache` | tables and unpacked clusters, at most 32 MB for each kind |
+
+Rules that hold for all of them:
+
+1. **Never raw by mistake.** A known signature leads to a device or to an
+   error. Formats without support are in a table of signatures.
+2. **The backing image is always opened read-only.** The format in the header
+   is binding: a base marked `raw` is raw even if it looks like a container,
+   because a guest can write such a header into its disk. Without a format the
+   signature decides. Loops in the chain are an error; names must be plain
+   files.
+3. **Metadata is written through**, new data before the entry that refers to
+   it, and the release of old clusters last. There is nothing to repair after
+   a killed process except unused clusters.
+4. **Values from the file are bounded** before they size a buffer or a loop.
+   For writing to qcow2, the places of all active metadata are known, and a
+   cluster there is never handed out or overwritten, even if the refcounts are
+   wrong.
+5. **Zeros on unallocated space allocate nothing.**
+
+qcow2 allocation: the lowest cluster with refcount 0. A missing refcount block
+is put into the first cluster of the range that it describes. When the refcount
+table is full, a larger one is written behind the old range together with the
+blocks for itself, and then the header changes. An L2 table or data cluster
+with a refcount above 1 belongs to a snapshot too and is copied.
+
+Decoders without dependencies: inflate (C++; `zlib` in Python), zstd (both;
+Python 3.14 uses its standard library), LZMA (C++; `lzma` in Python), FLAC and
+the Huffman codec of CHD, and DMS (both).
 
 ### 4.2 Raw physical device access per OS
 

@@ -1,7 +1,8 @@
 # amidisk — Amiga disk image toolkit
 
-Reliable read/write access to Amiga hard-disk images (HDF), VHD images and
-floppy ADFs on modern systems: full RDB partition handling, native OFS/FFS
+Reliable read/write access to Amiga hard-disk images (HDF), the disk images of
+emulators and virtual machines (qcow2, VHD, VDI, VMDK and more) and floppy
+ADFs on modern systems: full RDB partition handling, native OFS/FFS
 read/write for all classic dostypes, native PFS3, SFS and NGFS read/write,
 filesystem check/repair, and an RDB rescue tool for disks whose partition
 table was overwritten.
@@ -21,9 +22,18 @@ Both share the same architecture and on-disk format knowledge, described in
 | Layer | Read | Write | Notes |
 |---|---|---|---|
 | HDF / raw images | Y | Y | sparse-friendly |
-| VHD fixed | Y | Y | as used by WinUAE |
-| VHD dynamic | Y | - | convert to fixed to write |
 | ADF (DD/HD floppies) | Y | Y | |
+| qcow2 v2, v3 (QEMU) | Y | Y | zlib and zstd compression, backing files, internal snapshots, extended L2 entries |
+| VHD fixed, dynamic | Y | Y | as used by WinUAE |
+| VHD differencing | Y | - | checked with self-made images only |
+| VDI dynamic, fixed (VirtualBox) | Y | Y | |
+| VMDK sparse, flat, split at 2 GB (VMware) | Y | Y | images with a parent are read-only |
+| VMDK stream-optimized | Y | - | |
+| VHDX dynamic, fixed (Hyper-V) | Y | - | |
+| qcow v1 | Y | - | |
+| CHD v5 hard disks (MAME) | Y | - | codecs zlib, zstd, lzma, huff, flac |
+| `.adz`, `.hdz` (gzip) | Y | - | unpacked when opened, above 64 MB into a temporary file |
+| `.dms` | Y | - | all packing modes; not encrypted ones |
 | RDB partition table | Y | Y | init / add / delete / rescue; FSHD+LSEG driver extraction |
 | MBR-wrapped RDB (PiStorm/Emu68) | Y | - | auto-detected |
 | OFS/FFS DOS\0-\3 | Y | Y | incl. international mode, any block size 512-32K |
@@ -33,6 +43,14 @@ Both share the same architecture and on-disk format knowledge, described in
 | SFS (SFS\0) | Y | Y | native read/write/format/check, AmigaOS 3 and 4 layout |
 | SFS (SFS\2, AmigaOS 4) | Y | Y | native read/write/format/check; [format notes](doc/sfs2-format.md) |
 | NGFS (NGF\0, AmigaOS 4) | Y | Y | native read/write/format/check, hard and soft links; [format notes](doc/ngfs-format.md) |
+
+**Containers** are recognized by their signature, not by the file name, and
+need no conversion: `amidisk ls disk.qcow2:DH0/S` reads only the clusters it
+needs. A container that amidisk knows but cannot open (encrypted, with an
+external data file, damaged, or one of the other known formats such as QED or
+Parallels) is refused with a message and never taken for a raw disk. See
+[Disk images of emulators](doc/user_guide.md#disk-images-of-emulators) for
+what to observe when writing.
 
 All engines support **streaming**: `read_file()` yields chunks and
 `write_file(path, source, size=...)` accepts bytes, file-likes, or chunk
@@ -85,7 +103,7 @@ lists the differences, as of amitools 0.10.1:
 | **RDB rescue** | not available | lost-partition scan + simulated rebuild + commit |
 | **Dry run for risky operations** | writes go to the image | `part-del`, `rdb-rebuild` and `repair` simulate in a copy-on-write overlay; `--write` applies them (`rdb-rebuild` saves a backup and reads the blocks back) |
 | **MBR-wrapped RDB** (PiStorm / Emu68) | not detected | auto-detected |
-| **VHD** | not supported | fixed read/write, dynamic read |
+| **Emulator disk images** (qcow2, VHD, VDI, VMDK, ...) | not supported | see the support matrix |
 | **Import from archives** | not available | `.tar`/`.tar.gz`/`.zip`/`.lha`/`.7z`/`.rar` straight into a volume |
 | **Incremental sync** | not available | rsync-style `sync` |
 | **Implementations** | Python | interchangeable Python and C++20 tools: same commands, options, output and exit codes |
@@ -331,8 +349,8 @@ with open_image("work.hdf", writable=True) as img:
 ```
 
 Lower layers are importable on their own: `amidisk.blkdev`
-(`ImageFileBlkDev`, `VHDBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`),
-`amidisk.rdb` (`RDisk`, block classes -- a port of amitools' rdblib --
+(`open_blkdev`, `ImageFileBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`),
+`amidisk.containers` (qcow2, VHD, VDI, VMDK, ...), `amidisk.rdb` (`RDisk`, block classes -- a port of amitools' rdblib --
 and `rescue`), `amidisk.fs.ffs` / `fs.pfs3` / `fs.sfs` / `fs.ngfs`.
 
 ### C++
@@ -362,7 +380,7 @@ auto report = vol->check(/*deep=*/true);
 
 The C++ library (`libamidisk`) is a static library with the same layered
 architecture as Python: `BlockDevice` trait (`ImageFileBlkDev`,
-`VHDBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`, `BulkWriteCache`),
+`ContainerBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`, `BulkWriteCache`),
 `RDisk` / `rescue`, and `FFSVolume` / `PFS3Volume` / `SFSVolume` / `NGFSVolume` engines
 all behind a common `Volume` interface.
 
@@ -373,7 +391,8 @@ amidisk/
 |-- amidisk_python/                Python reference implementation
 |   |-- pyproject.toml             package metadata + 'amidisk' entrypoint
 |   |-- src/amidisk/
-|   |   |-- blkdev.py              L0/L1: image containers + COW overlay
+|   |   |-- blkdev.py              L0/L1: raw images + COW overlay
+|   |   |-- containers/            qcow2, VHD, VDI, VMDK, VHDX, qcow, CHD, gzip, DMS
 |   |   |-- rdb/                   RDSK/PART/FSHD/LSEG + rescue
 |   |   |-- fs/ffs.py              native OFS/FFS (read/write/format/check/repair)
 |   |   |-- fs/pfs3.py             native PFS3 (pfs3aio structures)
@@ -390,16 +409,18 @@ amidisk/
 |   |-- docker/Dockerfile          reproducible Linux build + test
 |   |-- src/
 |   |   |-- commands.cpp/h         CLI commands (port of cli.py and sync.py)
-|   |   |-- blkdev/                BlockDevice, image_file, vhd, part_blkdev, overlay, bulk_cache
+|   |   |-- blkdev/                BlockDevice, image_file, part_blkdev, overlay, bulk_cache,
+|   |   |                          containers (qcow2, vhd, vdi, vmdk, readonly, chd)
 |   |   |-- rdb/                   blocks, rdisk, rescue
 |   |   |-- fs/                    ffs, pfs3, sfs, ngfs, volume.h (common interface), util
-|   |   |-- archives/              tar, gzip, zip (native) + lha/rar/7z (host tools)
+|   |   |-- archives/              tar, gzip, zip (native) + lha/rar/7z (host tools);
+|   |   |                          decoders for zstd, LZMA and DMS
 |   |   |-- image.cpp/h            DiskImage facade
 |   |   |-- safety.cpp/h           overlay simulate/verify/commit workflow
 |   |   |-- cli_util.cpp/h         human_size, parse_size, truncate_name, progress
 |   |   |-- output.cpp/h           formatted output helpers
 |   |   `-- main.cpp               amidisk CLI (uses CLI11)
-|   |-- fuzz/                      fuzzers for volumes, images and archives
+|   |-- fuzz/                      fuzzers for volumes, images, containers and archives
 |   `-- tests/                     GoogleTest suite
 |
 |-- data/
@@ -426,9 +447,17 @@ PYTHONPATH=amidisk_python/src python3 -m unittest discover -s amidisk_python/tes
 cd amidisk_cpp && cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
-The C++ test suite (GoogleTest) covers: block devices, RDB read/write,
+The C++ test suite (GoogleTest) covers: block devices, image containers, RDB read/write,
 FFS read/modify/format/check, PFS3 read/write, SFS and NGFS
 (including parity with the Python engines), RDB rescue, archive extraction, bitmap flushing, and performance features.
+
+### Image containers
+
+`tests/test_containers.py` and `test_containers.cpp` make images with
+`qemu-img` and `chdman`, compare what amidisk reads with `qemu-img convert`,
+and let `qemu-img check` judge the images after writing. Without these
+programs only the small images in `data/test/containers` are tested
+(made by `amidisk_python/tests/make_container_fixtures.py`).
 
 ### Interchangeability of the two tools
 

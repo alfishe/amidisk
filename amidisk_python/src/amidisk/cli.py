@@ -192,6 +192,8 @@ def cmd_info(args):
         print("\n[ Global Image Info ]")
         print("image:  %s" % info["path"])
         print("kind:   %s  (%s)" % (info["kind"], human_size(info["size_bytes"])))
+        if "container" in info:
+            print("format: %s" % info["container"])
         if "rdb" in info:
             r = info["rdb"]
             print(

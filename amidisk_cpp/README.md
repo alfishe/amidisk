@@ -44,7 +44,9 @@ the Python implementation:
 ```
 L1  blkdev/   BlockDevice trait + backends
               ├── image_file   HDF / raw / ADF (sparse-friendly)
-              ├── vhd          VHD fixed + dynamic read
+              ├── container    detection and base classes of the image containers
+              ├── qcow2, vhd, vdi, vmdk   read and write
+              ├── readonly, chd   VHDX, qcow v1, gzip, DMS; CHD
               ├── part_blkdev  partition-scoped block device
               ├── overlay      copy-on-write (safety / dry-run)
               └── bulk_cache   write-coalescing for mass imports
@@ -62,7 +64,8 @@ L3  fs/       Filesystem engines (common Volume interface)
               ├── ngfs         NGFS (read/write/format/check)
               └── util         shared helpers
 
-    archives/ Archive streaming (tar, gzip, zip native; lha/rar/7z via host tools)
+    archives/ Archive streaming (tar, gzip, zip native; lha/rar/7z via host tools),
+              decoders for zstd, LZMA and DMS
     image.*   DiskImage facade — detection, volume dispatch
     safety.*  overlay simulate / verify / commit
 ```
@@ -115,7 +118,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 The GoogleTest suite covers:
-- Block devices (image file, VHD, partition, overlay)
+- Block devices (image file, partition, overlay)
+- Image containers, against `qemu-img` and `chdman` if they are installed
 - RDB read/write (create, add/delete partitions, fs embed/extract)
 - FFS (read, modify, format, check, bitmap flush, perf features)
 - PFS3 (read, write)
@@ -137,7 +141,7 @@ cmake -B build-asan -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined" \
 cmake -B build-fuzz -DAMIDISK_FUZZ=ON -DCMAKE_CXX_COMPILER=clang++ \
       -DCMAKE_CXX_FLAGS="-fsanitize=fuzzer-no-link,address,undefined" \
       -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-cmake --build build-fuzz --target fuzz_fs fuzz_image fuzz_input
+cmake --build build-fuzz --target fuzz_fs fuzz_image fuzz_input fuzz_container
 python3 fuzz/make_seeds.py corpus
 mkdir -p found && build-fuzz/bin/fuzz_fs found corpus/fs
 ```

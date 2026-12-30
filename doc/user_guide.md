@@ -1,6 +1,6 @@
 # amidisk User Guide
 
-`amidisk` is a high-performance command-line utility for manipulating Amiga Hard Disk Files (HDF), Virtual Hard Disks (VHD), and Floppy Disk Images (ADF). It natively understands Amiga Rigid Disk Block (RDB) partition tables and the OFS/FFS, PFS3, SFS (`SFS\0`, `SFS\2`) and NGFS filesystems, allowing you to interact with Amiga storage from modern systems exactly as if you were on a real Amiga.
+`amidisk` is a high-performance command-line utility for manipulating Amiga Hard Disk Files (HDF), the disk images of emulators and virtual machines (qcow2, VHD, VDI, VMDK and others), and Floppy Disk Images (ADF). It natively understands Amiga Rigid Disk Block (RDB) partition tables and the OFS/FFS, PFS3, SFS (`SFS\0`, `SFS\2`) and NGFS filesystems, allowing you to interact with Amiga storage from modern systems exactly as if you were on a real Amiga.
 
 Examples are written as `amidisk ...`. The Python and C++ tools take the same
 commands; without installing, the Python one runs as
@@ -12,6 +12,7 @@ commands; without installing, the Python one runs as
 3. [Managing Files & Directories](#managing-files--directories)
 4. [Inspecting & Benchmarking](#inspecting--benchmarking)
 5. [Repair & Recovery](#repair--recovery)
+6. [Disk images of emulators](#disk-images-of-emulators)
 
 ---
 
@@ -194,3 +195,63 @@ If your RDB contains embedded filesystems (like PFS3 or SFS) loaded by the Kicks
 ```bash
 amidisk fs-extract my_image.hdf pfs3aio.bin --dostype pfs3
 ```
+
+---
+
+## Disk images of emulators
+
+Every command takes an image container directly, without converting it:
+
+```sh
+amidisk info disk.qcow2
+amidisk ls disk.qcow2:DH0/S
+amidisk put driver.kmod overlay.qcow2:DH0/Kickstart/
+amidisk ls Workbench.dms:
+```
+
+`info` shows the container in the line `format:`. The format is found by the
+signature in the file; the name does not matter.
+
+| Format | Read | Write | Refused |
+|---|---|---|---|
+| qcow2 v2, v3 | yes | yes | encryption, external data file, unknown features; writing if the image is marked dirty or corrupt |
+| VHD fixed, dynamic | yes | yes | |
+| VHD differencing | yes | no | |
+| VDI dynamic, fixed | yes | yes | differencing images |
+| VMDK sparse and flat, in one file or split | yes | yes | ESX formats; writing with a parent, or if an extent lies in another folder |
+| VMDK stream-optimized | yes | no | |
+| VHDX dynamic, fixed | yes | no | differencing images, a log that must be replayed |
+| qcow v1 | yes | no | encryption |
+| CHD v5 hard disk | yes | no | other versions, CD-ROMs, images with a parent |
+| `.adz`, `.hdz`, `.dms` | yes | no | encrypted DMS, DMS files with a part of a disk |
+
+Before you write to such an image:
+
+* **Stop the emulator first.** amidisk does not lock the image, and two
+  programs that write to it at the same time destroy it.
+* **Overlays.** A write to an image with a backing file goes to that image
+  only; the backing file is opened read-only. Do not write to an image that
+  serves as the backing file of others: their content would change. qcow2 does
+  not record this, so amidisk cannot warn. A VMDK gets a new content id, and
+  programs then refuse the images made from it.
+* **Snapshots.** Clusters shared with an internal qcow2 snapshot are copied,
+  the snapshot keeps its content.
+* **Compression.** A compressed cluster that you change is stored
+  uncompressed. The file grows; `qemu-img convert -c` packs it again.
+* **Dirty bitmaps** (for incremental backups with QEMU) become invalid, as the
+  qcow2 specification demands. `qemu-img check` then reports their clusters as
+  leaked.
+* If amidisk is killed while it writes, a qcow2 image can contain unused
+  clusters. `qemu-img check -r leaks` removes them.
+
+`create` makes raw images only, whatever the file name. For a container, make
+it with the tool of the emulator and continue with amidisk:
+
+```sh
+qemu-img create -f qcow2 disk.qcow2 4G
+amidisk rdb-init disk.qcow2
+amidisk part-add disk.qcow2 DH0 --dostype ngfs --format Work
+```
+
+The Python tool has its own zstd decoder, which reads about 1 to 2 MB/s. From
+Python 3.14 on it uses the fast one of the standard library.

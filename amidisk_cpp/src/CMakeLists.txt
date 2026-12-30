@@ -1,7 +1,13 @@
 add_library(libamidisk STATIC
     blkdev/blkdev.cpp
     blkdev/image_file.cpp
+    blkdev/container.cpp
+    blkdev/qcow2.cpp
     blkdev/vhd.cpp
+    blkdev/vdi.cpp
+    blkdev/vmdk.cpp
+    blkdev/readonly.cpp
+    blkdev/chd.cpp
     blkdev/part_blkdev.cpp
     blkdev/overlay.cpp
     blkdev/bulk_cache.cpp
@@ -18,6 +24,9 @@ add_library(libamidisk STATIC
     archives/tar.cpp
     archives/base.cpp
     archives/inflate.cpp
+    archives/zstd.cpp
+    archives/lzma.cpp
+    archives/dms.cpp
     archives/lha.cpp
     archives/rar.cpp
     archives/sevenz.cpp

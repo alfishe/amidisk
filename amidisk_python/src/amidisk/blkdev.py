@@ -6,7 +6,6 @@ size and geometry, so image containers are swappable.
 """
 
 import os
-import struct
 
 
 class BlockDeviceError(Exception):
@@ -19,6 +18,7 @@ class BlockDevice:
     block_bytes = 512
     num_blocks = 0
     read_only = True
+    container = None    # name of the image container, None for a raw image
 
     def read(self, lba, count=1):
         raise NotImplementedError
@@ -171,115 +171,6 @@ class ImageFileBlkDev(BlockDevice):
         self.fh.close()
 
 
-VHD_COOKIE = b"conectix"
-VHD_DYN_COOKIE = b"cxsparse"
-VHD_TYPE_FIXED = 2
-VHD_TYPE_DYNAMIC = 3
-VHD_TYPE_DIFF = 4
-
-
-class VHDBlkDev(BlockDevice):
-    """Virtual Hard Disk container.
-
-    Fixed VHDs (raw data + 512-byte footer) support read and write.
-    Dynamic VHDs are supported read-only (BAT + per-block sector bitmaps).
-    """
-
-    def __init__(self, path, read_only=True):
-        self.path = path
-        self.block_bytes = 512
-        mode = "rb" if read_only else "r+b"
-        self.fh = open(path, mode)
-        self.fh.seek(0, os.SEEK_END)
-        file_size = self.fh.tell()
-        if file_size < 512:
-            raise BlockDeviceError("file too small for VHD")
-        self.fh.seek(file_size - 512)
-        footer = self.fh.read(512)
-        if footer[0:8] != VHD_COOKIE:
-            raise BlockDeviceError("no VHD footer cookie")
-        self.disk_type = struct.unpack_from(">I", footer, 0x3C)[0]
-        self.current_size = struct.unpack_from(">Q", footer, 0x30)[0]
-        if self.disk_type == VHD_TYPE_FIXED:
-            self.read_only = read_only
-            self.num_blocks = self.current_size // 512
-            # sanity: data region must fit before the footer
-            if self.num_blocks * 512 > file_size - 512:
-                self.num_blocks = (file_size - 512) // 512
-        elif self.disk_type == VHD_TYPE_DYNAMIC:
-            self.read_only = True
-            if not read_only:
-                raise BlockDeviceError(
-                    "dynamic VHD write not supported; convert to fixed VHD or HDF first"
-                )
-            self._parse_dynamic(footer)
-        else:
-            raise BlockDeviceError("unsupported VHD type %d" % self.disk_type)
-
-    def _parse_dynamic(self, footer):
-        data_offset = struct.unpack_from(">Q", footer, 0x10)[0]
-        self.fh.seek(data_offset)
-        dyn = self.fh.read(1024)
-        if dyn[0:8] != VHD_DYN_COOKIE:
-            raise BlockDeviceError("no VHD dynamic header")
-        table_offset = struct.unpack_from(">Q", dyn, 16)[0]
-        max_entries = struct.unpack_from(">I", dyn, 28)[0]
-        self.dyn_block_size = struct.unpack_from(">I", dyn, 32)[0]
-        self.fh.seek(table_offset)
-        raw = self.fh.read(max_entries * 4)
-        self.bat = struct.unpack(">%dI" % max_entries, raw)
-        # sector bitmap preceding each data block, padded to sectors
-        bitmap_bytes = (self.dyn_block_size // 512 + 7) // 8
-        self.bitmap_secs = (bitmap_bytes + 511) // 512
-        self.num_blocks = self.current_size // 512
-
-    def read(self, lba, count=1):
-        self._check_range(lba, count)
-        if self.disk_type == VHD_TYPE_FIXED:
-            self.fh.seek(lba * 512)
-            data = self.fh.read(count * 512)
-            if len(data) != count * 512:
-                raise BlockDeviceError("short read at lba %d" % lba)
-            return data
-        # dynamic: assemble sector by sector runs within VHD blocks
-        out = bytearray()
-        secs_per_block = self.dyn_block_size // 512
-        remaining = count
-        cur = lba
-        while remaining > 0:
-            bat_idx = cur // secs_per_block
-            in_blk = cur % secs_per_block
-            run = min(remaining, secs_per_block - in_blk)
-            entry = self.bat[bat_idx] if bat_idx < len(self.bat) else 0xFFFFFFFF
-            if entry == 0xFFFFFFFF:
-                out += b"\x00" * (run * 512)
-            else:
-                off = (entry + self.bitmap_secs + in_blk) * 512
-                self.fh.seek(off)
-                chunk = self.fh.read(run * 512)
-                if len(chunk) != run * 512:
-                    raise BlockDeviceError("short read in dynamic VHD block")
-                out += chunk
-            cur += run
-            remaining -= run
-        return bytes(out)
-
-    def write(self, lba, data):
-        if self.read_only:
-            raise BlockDeviceError("device is read-only")
-        if len(data) % 512 != 0:
-            raise BlockDeviceError("write size not sector aligned")
-        self._check_range(lba, len(data) // 512)
-        self.fh.seek(lba * 512)
-        self.fh.write(data)
-
-    def flush(self):
-        self.fh.flush()
-
-    def close(self):
-        self.fh.close()
-
-
 class PartBlockDevice(BlockDevice):
     """A partition presented as its own block device.
 
@@ -401,17 +292,16 @@ class OverlayBlockDevice(BlockDevice):
 
 def open_blkdev(path, read_only=True):
     """Auto-detect the container format and open the image."""
-    with open(path, "rb") as fh:
-        fh.seek(0, os.SEEK_END)
-        size = fh.tell()
-        if size >= 512:
-            fh.seek(size - 512)
-            footer = fh.read(512)
-        else:
-            footer = b""
-    if footer[0:8] == VHD_COOKIE:
-        return VHDBlkDev(path, read_only=read_only)
-    return ImageFileBlkDev(path, read_only=read_only)
+    from .containers import open_container
+
+    return open_container(path, read_only) or ImageFileBlkDev(path, read_only=read_only)
+
+
+def __getattr__(name):
+    if name == "VHDBlkDev":     # moved to its own module, still available here
+        from .containers.vhd import VHDBlkDev
+        return VHDBlkDev
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))
 
 
 def fill_parallel(dev, mv, segs, seg_bytes=16 << 20, threads=4):

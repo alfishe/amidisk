@@ -759,6 +759,7 @@ int cmd_info(const std::string& image, const std::string& volume, bool json, boo
     say("image:  " + arg.image);
     say(format("kind:   %s  (%s)", info["kind"].get<std::string>().c_str(),
                human_size(info["size_bytes"].get<uint64_t>()).c_str()));
+    if (info.contains("container")) say("format: " + info["container"].get<std::string>());
     if (info.contains("rdb")) {
         const auto& r = info["rdb"];
         say(format("disk:   %s %s %s  chs=%u/%u/%u  rdb@block %llu",

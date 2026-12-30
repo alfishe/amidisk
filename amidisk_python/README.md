@@ -1,8 +1,8 @@
 # amidisk — Python library + CLI
 
 Python reference implementation of the amidisk toolkit: reliable
-read/write access to Amiga hard-disk images (HDF), VHD images and floppy
-ADFs on modern systems — full RDB partition handling, native OFS/FFS
+read/write access to Amiga hard-disk images (HDF), disk images of emulators
+(qcow2, VHD, VDI, VMDK and more) and floppy ADFs on modern systems — full RDB partition handling, native OFS/FFS
 read/write for all classic dostypes, native PFS3, SFS and NGFS read/write,
 filesystem check/repair, and an RDB rescue tool for disks whose partition
 table was overwritten.
@@ -50,7 +50,8 @@ with open_image("work.hdf", writable=True) as img:
 ```
 
 Lower layers are importable on their own: `amidisk.blkdev`
-(`ImageFileBlkDev`, `VHDBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`),
+(`open_blkdev`, `ImageFileBlkDev`, `PartBlockDevice`, `OverlayBlockDevice`),
+`amidisk.containers` (`open_container` and the image containers),
 `amidisk.rdb` (`RDisk`, block classes — a port of amitools' rdblib —
 and `rescue`), `amidisk.fs.ffs` / `fs.pfs3` / `fs.sfs` / `fs.ngfs`,
 `amidisk.sync`, `amidisk.tarreader`.
@@ -61,7 +62,8 @@ and `rescue`), `amidisk.fs.ffs` / `fs.pfs3` / `fs.sfs` / `fs.ngfs`,
 amidisk_python/
   pyproject.toml             package metadata + 'amidisk' entrypoint
   src/amidisk/
-    blkdev.py                L0/L1: image containers as block devices + COW overlay
+    blkdev.py                L0/L1: raw images as block devices + COW overlay
+    containers/              qcow2, VHD, VDI, VMDK, VHDX, qcow, CHD, gzip, DMS
     rdb/blocks.py            RDSK/PART/FSHD/LSEG structures (amitools rdblib port)
     rdb/rdisk.py             RDB orchestration: parse, create, partition CRUD
     rdb/rescue.py            lost-partition scanner + RDB rebuilder
@@ -88,6 +90,9 @@ PYTHONPATH=src python3 -m unittest discover -s tests -t .
 
 PFS3 unit tests in `tests/pfs3/`, SFS in `tests/sfs/`, NGFS in `tests/ngfs/`. hst-imager interop
 tests skip unless the `HST_IMAGER` environment variable points at the binary.
+
+`tests/test_containers.py` tests the image containers against `qemu-img` and
+`chdman`; without them only the images in `../data/test/containers`.
 
 `tests/test_cli_parity.py` compares this tool with the C++ one; set
 `AMIDISK_CPP` to the C++ binary to run it.

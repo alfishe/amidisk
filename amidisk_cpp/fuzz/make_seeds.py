@@ -60,7 +60,28 @@ def zip_file(method):
     return buf.getvalue()
 
 
+def container_seeds(out):
+    """Images and packed data for fuzz_container: the first byte is the mode."""
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "..", "..", "data", "test", "containers")
+    for name in sorted(os.listdir(folder)):
+        with gzip.open(os.path.join(folder, name)) as fh:
+            data = fh.read()
+        # the metadata is at the front in most formats; whole files are slow
+        write(out, name[:-3] + "-ro", b"\x05" + data[: 256 << 10])
+        write(out, name[:-3] + "-rw", b"\x06" + data[: 256 << 10])
+        if name.startswith(("zstd", "disk.chd", "all-modes")):
+            for mode in range(5):
+                write(out, "%s-part%d" % (name[:-3], mode), bytes([mode | 0x38]) + data[4096:12000])
+    header = struct.pack(">4sIQIIQIIQQIIQQQQII", b"QFI\xfb", 3, 0, 0, 9, 1 << 20, 0, 32, 1024, 512, 1,
+                         0, 0, 0, 0, 0, 4, 104)
+    write(out, "tiny-qcow2", b"\x06" + header.ljust(512, b"\0") + struct.pack(">Q", 1536).ljust(512, b"\0")
+          + struct.pack(">Q", 1 << 63 | 2048).ljust(512, b"\0") + b"\0\1" * 6 + bytes(500)
+          + struct.pack(">Q", 1 << 63 | 2560).ljust(512, b"\0") + b"d" * 512)
+
+
 def main(out):
+    container_seeds(os.path.join(out, "container"))
     # fuzz_input: the first byte selects the mode (value % 7)
     for name, method in (("zip-stored", zipfile.ZIP_STORED), ("zip-deflated", zipfile.ZIP_DEFLATED)):
         write(os.path.join(out, "input"), name, bytes([3]) + zip_file(method))

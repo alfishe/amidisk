@@ -64,14 +64,18 @@ DiskImage::DiskImage(std::shared_ptr<BlockDevice> blkdev, const std::string& pat
 }
 
 void DiskImage::detect() {
+    // a container that cannot supply its first blocks is damaged, not blank
+    if (!blkdev_->container().empty()) {
+        std::vector<uint8_t> first(std::min<uint64_t>(blkdev_->num_blocks(), 16) * 512);
+        blkdev_->read(0, first);
+    }
+
     // 1. RDB within the first 16 blocks
     try {
         rdisk_ = RDisk::peek(blkdev_);
         if (rdisk_) {
-            if (blkdev_->kind() == DeviceKind::Vhd)
-                kind_ = "vhd+rdb";
-            else
-                kind_ = "hdf+rdb";
+            const std::string container = blkdev_->container();
+            kind_ = (container.empty() ? "hdf" : container) + "+rdb";
             for (const auto& p : rdisk_->partitions()) {
                 volumes_.push_back(std::make_unique<VolumeRef>(this, p->drv_name(), p.get()));
             }
@@ -215,6 +219,7 @@ nlohmann::json DiskImage::get_info() const {
     info["kind"] = kind_;
     info["size_bytes"] = blkdev_->size_bytes();
     info["writable"] = writable_;
+    if (!blkdev_->container().empty()) info["container"] = blkdev_->describe();
 
     if (rdisk_) {
         const RDBlock& r = *rdisk_->rdsk();

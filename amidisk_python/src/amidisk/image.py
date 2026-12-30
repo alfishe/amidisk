@@ -116,12 +116,13 @@ class DiskImage:
         self._detect()
 
     def _detect(self):
+        if self.blkdev.container:
+            # one that cannot supply its first blocks is damaged, not blank
+            self.blkdev.read(0, min(self.blkdev.num_blocks, 16))
         rd = RDisk(self.blkdev)
         if rd.open():
             self.rdisk = rd
-            self.kind = (
-                "vhd+rdb" if type(self.blkdev).__name__ == "VHDBlkDev" else "hdf+rdb"
-            )
+            self.kind = (self.blkdev.container or "hdf") + "+rdb"
             for part in rd.get_partitions():
                 self.volumes.append(VolumeRef(self, part.drv_name, part))
             return
@@ -211,6 +212,8 @@ class DiskImage:
             "size_bytes": self.blkdev.size_bytes(),
             "writable": self.writable,
         }
+        if self.blkdev.container:
+            info["container"] = self.blkdev.describe()
         if self.rdisk:
             info["rdb"] = self.rdisk.get_info()
             info["partitions"] = [p.get_info() for p in self.rdisk.get_partitions()]
