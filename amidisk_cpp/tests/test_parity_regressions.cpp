@@ -76,6 +76,35 @@ TEST(ParityRegression, LongNamesKeepNameCommentAndDate) {
     EXPECT_TRUE(vol.check(true).errors.empty());
 }
 
+// A backslash is an ordinary character of an Amiga name; only '/' separates.
+template <class V>
+void backslash_belongs_to_the_name(V& vol) {
+    vol.mkdir("d");
+    vol.write_file("d/blue\\box", bytes("x"));
+    auto entries = vol.list_dir("d");
+    ASSERT_EQ(entries.size(), 1u);
+    EXPECT_EQ(entries[0].name_str(), "blue\\box");
+    EXPECT_THROW(vol.delete_path("d/blue/box"), std::exception);
+    vol.rename("d/blue\\box", "a\\b");
+    EXPECT_TRUE(vol.list_dir("d").empty());
+    vol.delete_path("a\\b");
+    EXPECT_EQ(vol.list_dir("").size(), 1u);
+    EXPECT_TRUE(vol.check(true).errors.empty());
+}
+
+TEST(ParityRegression, FfsBackslashBelongsToTheName) {
+    FFSVolume vol(disk(4), 1, 2, 0x444F5303);
+    vol.format("Slash", 0x444F5303);
+    backslash_belongs_to_the_name(vol);
+}
+
+TEST(ParityRegression, Pfs3BackslashBelongsToTheName) {
+    PFS3Volume vol(disk(8), 1, 0x50465303);
+    vol.format("Slash", 0x50465303);
+    vol.open();
+    backslash_belongs_to_the_name(vol);
+}
+
 TEST(ParityRegression, DirCacheFollowsEveryChange) {
     auto dev = disk(4);
     FFSVolume vol(dev, 1, 2, 0x444F5305);

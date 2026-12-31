@@ -474,11 +474,11 @@ PFS3Entry PFS3Volume::root_entry() {
 static std::vector<std::string> split_path(const std::string& path) {
     std::vector<std::string> parts;
     size_t start = 0;
-    size_t end = path.find_first_of("/\\");
+    size_t end = path.find('/');
     while (end != std::string::npos) {
         if (end > start) parts.push_back(path.substr(start, end - start));
         start = end + 1;
-        end = path.find_first_of("/\\", start);
+        end = path.find('/', start);
     }
     if (start < path.length()) parts.push_back(path.substr(start));
     return parts;

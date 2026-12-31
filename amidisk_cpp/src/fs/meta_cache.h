@@ -167,11 +167,12 @@ inline int64_t amiga_now() {
 inline int64_t from_unix(int64_t t) { return t > kAmigaEpoch ? t - kAmigaEpoch : 0; }
 inline int64_t to_unix(int64_t amiga) { return amiga + kAmigaEpoch; }
 
+// Only '/' separates: a backslash is an ordinary character of an Amiga name.
 inline std::vector<std::string> split_path(const std::string& path) {
     std::vector<std::string> out;
     std::string part;
     for (char c : path) {
-        if (c == '/' || c == '\\') {
+        if (c == '/') {
             if (!part.empty()) out.push_back(part);
             part.clear();
         } else {

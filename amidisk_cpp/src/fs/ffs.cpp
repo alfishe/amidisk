@@ -466,7 +466,7 @@ std::vector<std::string> FFSVolume::split(const std::string& path) const {
     std::vector<std::string> parts;
     std::string current;
     for (char c : path) {
-        if (c == '/' || c == '\\') {
+        if (c == '/') {
             if (!current.empty()) parts.push_back(current);
             current.clear();
         } else {

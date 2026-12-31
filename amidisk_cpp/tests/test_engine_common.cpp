@@ -58,6 +58,22 @@ TEST_P(Engine, OverwriteRenameDelete) {
     EXPECT_CLEAN(*vol);
 }
 
+TEST_P(Engine, BackslashBelongsToTheName) {
+    vol->mkdir("d");
+    vol->mkdir("d/x\\y");
+    vol->write_file("d/x\\y/blue\\box", pattern(700));
+    remount();
+    EXPECT_EQ(names(*vol, "d"), std::vector<std::string>{"x\\y"});
+    EXPECT_EQ(names(*vol, "d/x\\y"), std::vector<std::string>{"blue\\box"});
+    EXPECT_EQ(read_all(*vol, "d/x\\y/blue\\box"), pattern(700));
+    EXPECT_ANY_THROW(read_all(*vol, "d/x/y/blue/box"));
+    vol->rename("d/x\\y/blue\\box", "a\\b");
+    EXPECT_EQ(read_all(*vol, "a\\b"), pattern(700));
+    vol->delete_path("a\\b");
+    vol->delete_path("d", true);
+    EXPECT_CLEAN(*vol);
+}
+
 TEST_P(Engine, RejectsBadNames) {
     EXPECT_ANY_THROW(vol->mkdir("a:b"));
     EXPECT_ANY_THROW(vol->write_file(std::string(300, 'n'), pattern(1)));
