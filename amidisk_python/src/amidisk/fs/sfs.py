@@ -15,11 +15,11 @@ import struct
 import sys
 from array import array
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from .ffs import FSError
 from ..blkdev import fill_parallel, alloc_read_buffer
-from .util import EPOCH, UPPER_TABLE_INTL, protect_to_str
+from .util import EPOCH, UPPER_TABLE_INTL, now, protect_to_str
 
 DOSTYPE_SFS0 = 0x53465300
 DOSTYPE_SFS2 = 0x53465302
@@ -492,7 +492,7 @@ class SFSVolume:
             raise FSError("partition too large for SFS")
         self.totalblocks = total
         self.case_sensitive = case_sensitive
-        now = _secs(datetime.now())
+        created = _secs(now())
         start = getattr(self.dev, "start", 0) * self.dev.block_bytes
         end = start + self.dev.num_blocks * self.dev.block_bytes
         rec_hash = _sfs_hash(b".recycled", case_sensitive)
@@ -514,11 +514,11 @@ class SFSVolume:
 
         objc = block(R + 1, OBJC_ID)
         rec = self._build_record(label, ROOTNODE, 0x0F, R + 2,
-                                 R + 6 if recycled else 0, now, OTYPE_DIR, b"")
+                                 R + 6 if recycled else 0, created, OTYPE_DIR, b"")
         objc[OBJC_FIRST:OBJC_FIRST + len(rec)] = rec
         free = total - ADMIN_AREA - R - P - nb
         struct.pack_into(">9I", objc, bs - ROOTINFO_SIZE,
-                         0, 0, free, now, 0, 0, 0, 0, 0)
+                         0, 0, free, created, 0, 0, 0, 0, 0)
         put(R + 1, objc)
 
         htab = block(R + 2, HTAB_ID)
@@ -548,7 +548,7 @@ class SFSVolume:
             recy = block(R + 6, OBJC_ID)
             _p32(recy, 12, ROOTNODE)
             rec = self._build_record(
-                b".recycled", RECYCLEDNODE, 0x0C, 0, 0, now,
+                b".recycled", RECYCLEDNODE, 0x0C, 0, 0, created,
                 OTYPE_DIR | OTYPE_QUICKDIR | OTYPE_UNDELETABLE | OTYPE_HIDDEN, b"")
             recy[OBJC_FIRST:OBJC_FIRST + len(rec)] = rec
             put(R + 6, recy)
@@ -566,7 +566,7 @@ class SFSVolume:
         for blk in (0, total - 1):
             root = block(0, self.v.root_id, own=blk)
             struct.pack_into(">H", root, 12, self.v.version)
-            _p32(root, 16, now)
+            _p32(root, 16, created)
             root[20] = ((ROOTBITS_RECYCLED if recycled else 0)
                         | (ROOTBITS_CASESENSITIVE if case_sensitive else 0))
             struct.pack_into(">2Q", root, 32, start, end)
@@ -660,7 +660,7 @@ class SFSVolume:
     def _split(path):
         if isinstance(path, str):
             path = path.encode("latin-1", errors="replace")
-        return [p for p in path.replace(b"\\", b"/").split(b"/") if p]
+        return [p for p in path.split(b"/") if p]
 
     def _key(self, name):
         return bytes(name) if self.case_sensitive else bytes(name).translate(UPPER_TABLE_INTL)
@@ -1318,7 +1318,7 @@ class SFSVolume:
         """Date of a changed directory/file; clears its 'archived' bit."""
         e = self._entry(node)
         raw = self._mod(e.objc_block, OBJC_ID)
-        _p32(raw, e.objc_offset + self.v.date_off, _secs(datetime.now()))
+        _p32(raw, e.objc_offset + self.v.date_off, _secs(now()))
         if node != ROOTNODE:
             _p32(raw, e.objc_offset + 8, _u32(raw, e.objc_offset + 8) & ~0x10)
 
@@ -1448,7 +1448,7 @@ class SFSVolume:
                         start += part
                         n -= part
             node = self._create(parent, name, 0, protect, comment,
-                                _secs(mtime or datetime.now()),
+                                _secs(mtime or now()),
                                 runs[0][0] if runs else 0, size)
             for i, (start, n) in enumerate(runs):
                 nxt = runs[i + 1][0] if i + 1 < len(runs) else 0
@@ -1457,13 +1457,20 @@ class SFSVolume:
             self._stream_into(data, size, runs)
         return node
 
-    def mkdir(self, path):
+    def set_date(self, path, mtime):
+        """Date of an existing object; nothing else changes."""
+        with self._operation():
+            e = self.resolve(path)
+            _p32(self._mod(e.objc_block, OBJC_ID), e.objc_offset + self.v.date_off,
+                 _secs(mtime))
+
+    def mkdir(self, path, protect=0, comment=b"", mtime=None):
         with self._operation():
             parent, name = self._split_parent(path)
             if self._lookup(parent, name) is not None:
                 raise FSError("already exists: %s" % path)
-            return self._create(parent, name, OTYPE_DIR, 0, b"",
-                                _secs(datetime.now()))
+            return self._create(parent, name, OTYPE_DIR, protect, comment,
+                                _secs(mtime or now()))
 
     def makedirs(self, path):
         cur = []
@@ -1488,7 +1495,7 @@ class SFSVolume:
                 raise FSError("already exists: %s" % path)
             blk = self._alloc_admin()
             node = self._create(parent, name, OTYPE_LINK, 0, b"",
-                                _secs(datetime.now()), data=blk)
+                                _secs(now()), data=blk)
             raw = self._new(blk, SLNK_ID)
             _p32(raw, 12, node)
             raw[24:24 + len(target)] = target

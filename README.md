@@ -248,6 +248,13 @@ amidisk mkdir IMAGE:VOL/path [-p]
 amidisk rm IMAGE:VOL/path [-r] [-f]
 amidisk mv IMAGE:VOL/old IMAGE:VOL/new
 
+# disks from layers of host folders, images and archives (doc/layered-volumes-design.md)
+amidisk compose plan|ls|session DISK.amicompose.json       # or .yaml
+amidisk compose build DISK.amicompose.json IMAGE [--force] [--no-check]
+amidisk compose image DISK.amicompose.json [--cache DIR] [-q]      # cached image, its path on stdout
+amidisk compose flatten DISK.amicompose.json IMAGE [--delta FILE]
+amidisk compose writeback DISK.amicompose.json [--image RAW --key KEY] [-n]
+
 # images, partitions, drivers
 amidisk create IMAGE --size 500M [--format LABEL] [--dostype DT] [--force]
 amidisk create IMAGE.adf --adf [--format LABEL] [--dostype DT]

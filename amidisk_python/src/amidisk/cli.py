@@ -1658,6 +1658,9 @@ def main(argv=None):
     p.add_argument("--bulk", action="store_true", help="batch metadata commits for image writes (faster)")
     p.set_defaults(func=cmd_sync)
 
+    from .compose.cli import add_parser as add_compose
+    add_compose(sub)
+
     p = sub.add_parser("help", help="show detailed help for a specific command (or 'all')")
     p.add_argument("command", nargs="?", help="command name, or 'all' for every command")
     

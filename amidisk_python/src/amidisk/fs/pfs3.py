@@ -19,7 +19,7 @@ import struct
 
 from .ffs import FSError  # shared exception type
 from ..blkdev import fill_parallel, alloc_read_buffer
-from .util import amiga_to_datetime, protect_to_str
+from .util import amiga_to_datetime, datetime_to_amiga, now, protect_to_str
 
 # rootblock.disktype values
 ID_PFS_DISK = 0x50465301   # 'PFS\1'
@@ -359,7 +359,7 @@ class PFS3Volume:
     def _split(path):
         if isinstance(path, str):
             path = path.encode("latin-1", errors="replace")
-        return [p for p in path.replace(b"\\", b"/").split(b"/") if p]
+        return [p for p in path.split(b"/") if p]
 
     @staticmethod
     def _upper(c):
@@ -848,10 +848,8 @@ class PFS3Volume:
         if self.rext is not None:
             struct.pack_into(">I", self.rext, 8, self.datestamp)
             if touch_root_date:
-                from .util import datetime_to_amiga
-                from datetime import datetime as _dt
 
-                d, m, t = datetime_to_amiga(_dt.now())
+                d, m, t = datetime_to_amiga(now())
                 struct.pack_into(">3H", self.rext, 16, d & 0xFFFF, m, t)
             self._write_reserved(self.extension, self.rext)
 
@@ -891,8 +889,6 @@ class PFS3Volume:
 
     def _build_direntry(self, etype, anode, fsize, name, comment=b"",
                         protect=0, mtime=None):
-        from .util import datetime_to_amiga
-        from datetime import datetime as _dt
 
         name = bytes(name)
         limit = min(getattr(self, "fnsize", 32) - 1, 107)
@@ -901,7 +897,7 @@ class PFS3Volume:
         if b"/" in name or b":" in name or any(c < 32 for c in name):
             raise FSError("invalid characters in name")
         comment = bytes(comment)[:79]
-        d, m, t = datetime_to_amiga(mtime or _dt.now())
+        d, m, t = datetime_to_amiga(mtime or now())
         fixed = struct.pack(
             ">bIIHHHBB", etype, anode, fsize & 0xFFFFFFFF,
             d & 0xFFFF, m, t, protect & 0xFF, len(name)
@@ -1089,7 +1085,21 @@ class PFS3Volume:
         return parent, parts[-1]
 
     # -- public mutating API -------------------------------------------------
-    def mkdir(self, path):
+    def set_date(self, path, mtime):
+        """Date of an existing object; nothing else changes."""
+        self._begin()
+        parent, name = self._split_parent(path)
+        loc = self._locate_entry(parent.anode, name)
+        if loc is None:
+            raise FSError("path not found: %s" % path)
+        bn, off, _ = loc
+        raw = bytearray(self._read_reserved(bn))
+        d, m, t = datetime_to_amiga(mtime)
+        struct.pack_into(">3H", raw, off + 10, d & 0xFFFF, m, t)
+        self._write_reserved(bn, raw)
+        self._commit()
+
+    def mkdir(self, path, protect=0, comment=b"", mtime=None):
         self._begin()
         parent, name = self._split_parent(path)
         if self._locate_entry(parent.anode, name):
@@ -1102,7 +1112,8 @@ class PFS3Volume:
         self._write_reserved(dirblk, raw)
         self._save_anode(anodenr, 1, dirblk, 0)
         self._dir_cache_drop(anodenr)
-        entry = self._build_direntry(ST_USERDIR, anodenr, 0, name)
+        entry = self._build_direntry(ST_USERDIR, anodenr, 0, name, comment,
+                                     protect, mtime)
         self._add_entry(parent, entry)
         self._commit()
         return anodenr
@@ -1384,10 +1395,8 @@ class PFS3Volume:
         reserved_free = numreserved - rb_blocks - 1
         blocksfree = total - rescluster * numreserved - firstreserved
 
-        from .util import datetime_to_amiga
-        from datetime import datetime as _dt
 
-        d, m, t = datetime_to_amiga(_dt.now())
+        d, m, t = datetime_to_amiga(now())
 
         # bootblock: 2 logical blocks, PFS\1 magic
         boot = bytearray(2 * bs)
@@ -1446,7 +1455,7 @@ class PFS3Volume:
         self.split_anodes = True
         self.large_file = False
         self.superindex_tab = (0,) * 16
-        self.created = _dt.now()
+        self.created = now()
         self.fnsize = 32
         self.max_name_len = 31
         self._anode_cache = {}

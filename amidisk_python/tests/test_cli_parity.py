@@ -24,6 +24,7 @@ import tempfile
 import time
 import unittest
 import zipfile
+from datetime import datetime
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(os.path.dirname(TEST_DIR), "src")
@@ -660,6 +661,131 @@ class ContainerImages(CliParity):
                     texts.append(p.stderr.decode().replace("\r\n", "\n"))
                 self.assertTrue(texts[0].startswith("error: containers/" + name))
                 self.assertEqual(*texts)
+
+
+@unittest.skipUnless(CPP, "set AMIDISK_CPP to the C++ binary")
+class Compose(unittest.TestCase):
+    """`compose` by either tool, and by both in turns on one folder. The
+    folder has the same path each time: it is part of the content key."""
+
+    maxDiff = None
+    TOOLS = {"cpp": [os.path.abspath(CPP or "")], "py": [sys.executable, "-m", "amidisk"]}
+
+    def inputs(self, root, dostype, kind, size):
+        def write(rel, data, mtime=OLD):
+            path = os.path.join(root, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data)
+            os.utime(path, (mtime, mtime))
+
+        write("os/C/Dir", b"d" * 3000)
+        write("os/C/Gone", b"gone")
+        write("os/S/Startup-Sequence", b"C:Dir\n")
+        write("os/S/Startup-Sequence.uaem", b"-s--rwed 2020-01-02 03:04:05.00 boot script\n")
+        write("os/Libs/big.library", bytes(range(256)) * 700, OLD + 5)
+        write("os/Libs.uaem", b"----rwe- 2018-07-08 09:10:11.00 libraries\n")
+        write("user/c/dir", b"upper")
+        write("user/caf\u00e9/x", b"latin-1 name")
+        write("user/" + "n" * 40, b"long")
+        write("user/.amimeta.json", b'{"entries": {"c": {"comment": "own commands"}}}')
+        for i in range(80):
+            write("user/many/file %d" % i, b"%d" % i)
+        if os.name != "nt":
+            os.symlink("../C/Dir", os.path.join(root, "os", "S", "link"))
+        with tarfile.open(os.path.join(root, "add.tar"), "w") as tar:
+            for name in ("t/first", "t/sub/second"):
+                member = tarfile.TarInfo(name)
+                member.size, member.mtime = len(name), OLD + 400
+                tar.addfile(member, io.BytesIO(name.encode()))
+        os.utime(os.path.join(root, "add.tar"), (OLD, OLD))
+        for base, _, _ in os.walk(root, topdown=False):
+            os.utime(base, (OLD, OLD))
+        disk = {"kind": kind, "size": size} if size else {"kind": kind}
+        with open(os.path.join(root, "d.amicompose.json"), "w") as fh:
+            json.dump({"disk": disk, "fixed_time": OLD, "writes": {"session": "delta"}, "partitions": [
+                {"name": "DH0", "label": "Parity", "dostype": dostype, "layers": [
+                    {"source": {"folder": "os"}, "exclude": ["**/*.bak"]},
+                    {"source": {"archive": "add.tar"}, "mount": "Add/On"},
+                    {"source": {"folder": "user"}, "whiteout": ["C/Gone", "None"],
+                     "writable": True}]}]}, fh)
+
+    def session(self, root):
+        """The guest's changes as a raw image and as the descriptor's delta."""
+        from amidisk.compose import ComposedSession, load_descriptor
+        from amidisk.image import DiskImage, ImageError
+
+        with ComposedSession(load_descriptor(os.path.join(root, "d.amicompose.json"))) as s:
+            img = DiskImage("", writable=True, blkdev=s.device)
+            try:
+                vol = img.get_volume("DH0").mount()
+            except ImageError:
+                vol = img.get_volume("").mount()
+            when = datetime(2010, 1, 2, 3, 4, 6)
+            vol.write_file("C/New", b"new", protect=0x42, comment=b"a comment", mtime=when)
+            vol.write_file("Libs/big.library", b"smaller", mtime=when)
+            vol.mkdir("Drawer")
+            vol.write_file("Drawer/caf\u00e9*x", b"x", mtime=when)
+            vol.delete("many/file 7")
+            vol.delete("S/Startup-Sequence")
+            for path in ("C", "Libs", "Drawer", "many", "S"):
+                vol.set_date(path, when)
+            s.finish()
+            s.flatten(os.path.join(root, "session.hdf"))
+
+    def run_all(self, order, *target):
+        root = os.path.join(self.base, "disk")
+        if os.path.exists(root):
+            shutil.rmtree(root)
+        os.makedirs(root)
+        self.inputs(root, *target)
+        results, trees, turn = [], [], 0
+        for step in (["build", "out.hdf"], ["plan"], ["ls"], ["session"], ["image", "-q"], ["image"],
+                     self.session, ["flatten", "flat.hdf"], ["writeback", "-n"],
+                     ["writeback", "--image", "session.hdf"], ["image", "-q"], ["writeback", "-n"]):
+            if callable(step):
+                step(root)
+                continue
+            who = order[turn % len(order)]
+            turn += 1
+            proc = subprocess.run(
+                self.TOOLS[who] + ["compose", step[0], "d.amicompose.json"] + step[1:], cwd=root,
+                env=ENV, capture_output=True, timeout=120)
+            self.assertNotIn(b"Traceback", proc.stderr, proc.stderr.decode())
+            out = normalize(proc.stdout.decode("utf-8", "replace"))
+            results.append((step, proc.returncode, "\n".join(
+                line for line in out.split("\n")   # the archive import's own messages
+                if not line.startswith(("Transferred:", "Total size:", "verifying")))))
+        cache = [os.path.join(".amicompose-cache", n)
+                 for n in sorted(os.listdir(os.path.join(root, ".amicompose-cache")))]
+        for name in ["out.hdf", "flat.hdf"] + cache:
+            trees.append((name, snapshot_image(os.path.join(root, name))))
+            check = subprocess.run(self.TOOLS["cpp"] + ["check", name], cwd=root, env=ENV,
+                                   capture_output=True)
+            self.assertEqual(check.returncode, 0, check.stdout)
+        with open(os.path.join(root, "out.hdf"), "rb") as fh:
+            image = hashlib.sha1(fh.read()).hexdigest()
+        host = {k: v for k, v in snapshot_host(root).items() if not k.endswith((".log", ".delta"))}
+        return results, trees, host, image
+
+    def check(self, dostype, kind="rdb", size="16M", same_bytes=False):
+        self.base = tempfile.mkdtemp(prefix="amicompose-parity-")
+        self.addCleanup(shutil.rmtree, self.base)
+        runs = [self.run_all(order, dostype, kind, size)
+                for order in (["cpp"], ["py"], ["cpp", "py"], ["py", "cpp"])]
+        for run in runs[1:]:
+            self.assertEqual(run[0], runs[0][0])
+            self.assertEqual(run[1], runs[0][1])
+            self.assertEqual(run[2], runs[0][2])
+            if same_bytes:          # the allocators of FFS and PFS3 differ
+                self.assertEqual(run[3], runs[0][3])
+
+
+for _name, _target in (("ffs", ("DOS\\3",)), ("ofs_dc", ("DOS\\4",)), ("ffs_long", ("DOS\\7",)),
+                       ("pfs3", ("PFS\\3",)), ("adf", ("DOS\\1", "adf-hd", None)),
+                       ("sfs0", ("SFS\\0", "rdb", "16M", True)), ("sfs2", ("SFS\\2", "rdb", "16M", True)),
+                       ("ngfs", ("NGF\\0", "rdb", "64M", True))):
+    setattr(Compose, "test_" + _name, lambda self, t=_target: self.check(*t))
 
 
 if __name__ == "__main__":

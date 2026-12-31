@@ -354,8 +354,12 @@ amidisk_cpp/src/main.cpp          `amidisk compose plan|build|ls|diff|flatten|wr
 amidisk_cpp/tests/compose/        gtest, fixtures generated at run time
 ```
 
-Python (`amidisk_python`) is the spec for the engines, not for this module: compose is
-emulator-facing and C++ only; a Python port can follow if needed.
+Python (`amidisk_python`) has the same module as `amidisk.compose`, with the same subcommands of
+`amidisk compose`; the C interface is C++ only. Descriptors, content keys, cache folders, delta
+files, sidecars and write-back are the same, so both tools can work on one disk in turns. SFS and
+NGFS images are byte-identical, too; on FFS and PFS3 the two engines place blocks differently.
+Messages of the archive import go to stderr in Python. Tests: `tests/test_compose.py`,
+`tests/test_compose_yaml.py`, and both tools against each other in `tests/test_cli_parity.py`.
 
 ---
 

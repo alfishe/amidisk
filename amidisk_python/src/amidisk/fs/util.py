@@ -1,5 +1,6 @@
 """Amiga filesystem helpers: timestamps, protection bits, name hashing."""
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 # AmigaDOS epoch
@@ -17,6 +18,25 @@ UPPER_TABLE_INTL = bytes(
     (c - 0x20) if (0x61 <= c <= 0x7A) or (0xE0 <= c <= 0xFE and c != 0xF7) else c
     for c in range(256)
 )
+
+
+_fixed_now = None
+
+
+def now():
+    """The clock of all engines: local time, or the fixed time of a build."""
+    return _fixed_now or datetime.now()
+
+
+@contextmanager
+def fixed_clock(when):
+    """Every date the engines write inside is `when` (None: the real clock)."""
+    global _fixed_now
+    previous, _fixed_now = _fixed_now, when or _fixed_now
+    try:
+        yield
+    finally:
+        _fixed_now = previous
 
 
 def amiga_to_datetime(days, mins, ticks):

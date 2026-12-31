@@ -15,13 +15,14 @@ All eight classic dostypes are fully supported, including write:
 """
 
 import struct
-from datetime import datetime
+from contextlib import contextmanager
 
 from ..blkdev import fill_parallel, alloc_read_buffer
 
 from .util import (
     amiga_to_datetime,
     datetime_to_amiga,
+    now,
     hash_name,
     names_equal,
     protect_to_str,
@@ -591,7 +592,7 @@ class FFSVolume:
     def _split(path):
         if isinstance(path, str):
             path = path.encode("latin-1", errors="replace")
-        parts = [p for p in path.replace(b"\\", b"/").split(b"/") if p]
+        parts = [p for p in path.split(b"/") if p]
         return parts
 
     def _fill_comment(self, e):
@@ -903,7 +904,7 @@ class FFSVolume:
             i = j
 
     def _now_stamp(self, buf, long_idx, when=None):
-        d, m, t = datetime_to_amiga(when or datetime.now())
+        d, m, t = datetime_to_amiga(when or now())
         buf.put_long(long_idx, d)
         buf.put_long(long_idx + 1, m)
         buf.put_long(long_idx + 2, t)
@@ -1215,6 +1216,9 @@ class FFSVolume:
         """Rebuild the dircache chain of one directory from its hash table."""
         if not getattr(self, "dircache", False):
             return
+        if getattr(self, "_dc_pending", None) is not None:
+            self._dc_pending.add(dir_blk)
+            return
         dbuf = self.read_buf(dir_blk)
         self.bitmap.free(self._dc_chain(dbuf))
         records = [
@@ -1227,14 +1231,40 @@ class FFSVolume:
         self.write_buf(dir_blk, dbuf)
 
     # -- mutations ---------------------------------------------------------
-    def mkdir(self, path):
+    def set_date(self, path, mtime):
+        """Date of an existing object; nothing else changes."""
+        self._require_writable()
+        e = self.resolve(path)
+        buf = self.read_buf(e.blk)
+        self._now_stamp(buf, self._date_loc(e.blk), mtime)
+        buf.fix_checksum()
+        self.write_buf(e.blk, buf)
+        self._update_dircache(e.parent)     # its records carry the date too
+        self.bitmap.flush()
+
+    @contextmanager
+    def batch(self):
+        """Many writes into a new volume: the dircache of each touched
+        directory is rebuilt once at the end, not after every file."""
+        self._dc_pending = set()
+        try:
+            yield self
+        finally:
+            pending, self._dc_pending = self._dc_pending, None
+            for blk in sorted(pending):
+                self._update_dircache(blk)
+            self.bitmap.flush()
+
+    def mkdir(self, path, protect=0, comment=b"", mtime=None):
         self._require_writable()
         parent, name = self._resolve_parent(path)
         pbuf = self.read_buf(parent.blk)
         if self._find_in_dir(pbuf, name):
             raise FSError("already exists: %s" % path)
         (blk,) = self.bitmap.alloc(1)
-        buf = self._new_header(blk, ST_USERDIR, parent.blk, name)
+        buf = self._new_header(blk, ST_USERDIR, parent.blk, name, protect, comment)
+        if mtime is not None:
+            self._now_stamp(buf, self._date_loc(blk), mtime)
         buf.fix_checksum()
         self.write_buf(blk, buf)
         self._link_entry(parent.blk, blk, name)

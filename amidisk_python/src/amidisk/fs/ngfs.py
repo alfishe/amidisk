@@ -15,11 +15,11 @@ import struct
 import sys
 from array import array
 from contextlib import contextmanager
-from datetime import datetime
 
 from .ffs import FSError
 from ..blkdev import fill_parallel, alloc_read_buffer
 from .util import amiga_to_datetime, datetime_to_amiga, protect_to_str
+from .util import now as clock
 
 DOSTYPE_NGF0 = 0x4E474600
 MAGIC = b"NGF\x00"
@@ -551,7 +551,7 @@ class NGFSVolume:
         self.root_no = reserved or 2
         total = self.total = sectors // self.spb
         lay = layout(total, bs, self.root_no)
-        now = datetime.now()
+        now = clock()
         stamp = _stamp(now)
 
         text = "Amiga Partition:\n" + "".join("%s = %d\n" % kv for kv in (
@@ -813,7 +813,7 @@ class NGFSVolume:
     def _split(path):
         if isinstance(path, str):
             path = path.encode("latin-1", errors="replace")
-        return [p for p in path.replace(b"\\", b"/").split(b"/") if p]
+        return [p for p in path.split(b"/") if p]
 
     def resolve(self, path):
         cur = self.root_entry()
@@ -1043,7 +1043,7 @@ class NGFSVolume:
     def _touch(self, blk, now=None, parents=True):
         """Handler's 'update with date': date, clear the archive bit; the
         parent too, and raise the date of older ancestors."""
-        now = now or datetime.now()
+        now = now or clock()
         stamp = _stamp(now)
         level, seen = 0, set()
         while blk and blk not in seen:
@@ -1148,7 +1148,7 @@ class NGFSVolume:
     def _create(self, dirblk, name, btype, protect=0, now=None):
         """New object header, linked into `dirblk`."""
         self._check_name(name)
-        now = now or datetime.now()
+        now = now or clock()
         names = self._dir_names(dirblk)
         blk = self._alloc_one(dirblk)
         raw = self._new(blk, dirblk, btype)
@@ -1192,15 +1192,24 @@ class NGFSVolume:
             self._set_comment(blk, comment)
             self._write_data(blk, data, size)
             self._touch(blk, parents=False)
-            self._mod(blk, FILE_TYPES)[0x3A:0x40] = _stamp(mtime or datetime.now())
+            self._mod(blk, FILE_TYPES)[0x3A:0x40] = _stamp(mtime or clock())
         return blk
 
-    def mkdir(self, path):
+    def set_date(self, path, mtime):
+        """Date of an existing object; nothing else changes."""
+        with self._operation():
+            e = self.resolve(path)
+            self._mod(e.target, OBJECT_TYPES)[0x3A:0x40] = _stamp(mtime)
+
+    def mkdir(self, path, protect=0, comment=b"", mtime=None):
         with self._operation():
             dirblk, name = self._split_parent(path)
             if self._exists(dirblk, name) is not None:
                 raise FSError("already exists: %s" % path)
-            return self._create(dirblk, name, T_DIR)
+            blk = self._create(dirblk, name, T_DIR, protect, mtime)
+            if comment:
+                self._set_comment(blk, comment)
+            return blk
 
     def makedirs(self, path):
         cur = []

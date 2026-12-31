@@ -73,6 +73,7 @@ amidisk_python/
     fs/ngfs.py               native NGFS engine
     archives/                tar, zip (native) + lha/rar/7z (host tools)
     sync.py                  rsync-style incremental sync
+    compose/                 disks from layers of host folders (amidisk compose)
     tarreader.py             streaming tar reader
     image.py                 DiskImage facade: detection, volume dispatch
     cli.py                   amidisk CLI
