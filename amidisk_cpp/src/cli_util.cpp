@@ -42,9 +42,19 @@ uint64_t parse_size(const std::string& text) {
         else if (suffix == 'g') { mult = 1024ULL * 1024 * 1024; t.pop_back(); }
     }
 
-    const double bytes = std::stod(t) * static_cast<double>(mult);
-    // negative, NaN and absurd values have no integer form
-    if (!(bytes >= 0 && bytes < 9.0e18)) throw std::invalid_argument("invalid size: " + text);
+    // the whole text must be the number: "4:G" is not 4, and std::stod also takes "0x10", "nan" and "inf"
+    size_t used = 0;
+    double number = -1;
+    if (t.find_first_not_of("0123456789.eE+- \t") == std::string::npos) {
+        try {
+            number = std::stod(t, &used);
+        } catch (const std::exception&) {
+            // no number at all, or out of range
+        }
+    }
+    while (used < t.size() && std::isspace((unsigned char)t[used])) used++;
+    const double bytes = number * static_cast<double>(mult);
+    if (used != t.size() || !(bytes >= 0 && bytes < 9.0e18)) throw std::invalid_argument("invalid size: " + text);
     return static_cast<uint64_t>(bytes);
 }
 
@@ -157,7 +167,13 @@ std::string truncate_name(const std::string& name, uint32_t max_len) {
     return base.substr(0, left) + "..." + base.substr(base.length() - right) + ext;
 }
 
-// --- Progress bar state ---
+// --- Progress output ---
+static thread_local bool g_progress_to_stderr = false;
+
+std::ostream& progress_stream() { return g_progress_to_stderr ? std::cerr : std::cout; }
+ProgressToStderr::ProgressToStderr() : previous_(g_progress_to_stderr) { g_progress_to_stderr = true; }
+ProgressToStderr::~ProgressToStderr() { g_progress_to_stderr = previous_; }
+
 static uint64_t g_last_bytes = 0;
 static double g_last_time = 0;
 
@@ -186,22 +202,19 @@ void print_progress(uint64_t current_bytes, uint64_t total_bytes, const std::str
 
     std::string file_display = current_file.substr(0, std::min((size_t)40, current_file.length()));
 
-    printf("\x1b[2K\r[%s] %5.1f%% (%s / %s) %s",
-           bar.c_str(), percent,
-           human_size(current_bytes).c_str(),
-           human_size(total_bytes).c_str(),
-           file_display.c_str());
-    fflush(stdout);
+    char text[32];
+    snprintf(text, sizeof(text), "%5.1f%%", percent);
+    progress_stream() << "\x1b[2K\r[" << bar << "] " << text << " (" << human_size(current_bytes) << " / "
+                      << human_size(total_bytes) << ") " << file_display << std::flush;
 }
 
 void print_transfer_stats(uint32_t file_count, uint32_t dir_count, uint64_t total_bytes, double elapsed) {
-    printf("\x1b[2K\r");
     if (elapsed <= 0) elapsed = 0.001;
     double speed = (total_bytes / 1024.0 / 1024.0) / elapsed;
-    printf("Transferred: %u files, %u dirs\n", file_count, dir_count);
-    printf("Total size:  %s\n", human_size(total_bytes).c_str());
-    printf("Time taken:  %.2f seconds\n", elapsed);
-    printf("Avg speed:   %.2f MB/s\n", speed);
+    char times[96];
+    snprintf(times, sizeof(times), "Time taken:  %.2f seconds\nAvg speed:   %.2f MB/s\n", elapsed, speed);
+    progress_stream() << "\x1b[2K\rTransferred: " << file_count << " files, " << dir_count << " dirs\n"
+                      << "Total size:  " << human_size(total_bytes) << "\n" << times;
 }
 
 } // namespace amidisk

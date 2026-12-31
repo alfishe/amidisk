@@ -358,7 +358,7 @@ Python (`amidisk_python`) has the same module as `amidisk.compose`, with the sam
 `amidisk compose`; the C interface is C++ only. Descriptors, content keys, cache folders, delta
 files, sidecars and write-back are the same, so both tools can work on one disk in turns. SFS and
 NGFS images are byte-identical, too; on FFS and PFS3 the two engines place blocks differently.
-Messages of the archive import go to stderr in Python. Tests: `tests/test_compose.py`,
+Messages of the archive import go to stderr: stdout carries results only. Tests: `tests/test_compose.py`,
 `tests/test_compose_yaml.py`, and both tools against each other in `tests/test_cli_parity.py`.
 
 ---

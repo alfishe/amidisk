@@ -2,6 +2,7 @@
 
 #include <string>
 #include <cstdint>
+#include <iosfwd>
 #include <map>
 
 namespace amidisk {
@@ -9,7 +10,8 @@ namespace amidisk {
 // human_size — format bytes as human-readable (B, KB, MB, GB, TB)
 std::string human_size(uint64_t n);
 
-// parse_size — parse a size string with K/M/G suffixes (e.g. "10M", "512K", "2G")
+// parse_size — parse a size string with K/M/G suffixes (e.g. "10M", "512K", "2G");
+// anything else is a std::invalid_argument
 uint64_t parse_size(const std::string& text);
 
 // DOS_TYPES — accepted dostype name → 32-bit value
@@ -21,6 +23,21 @@ uint32_t parse_dostype(const std::string& s);
 
 // truncate_name — truncate a filename to max_len, preserving extension with "..." notation
 std::string truncate_name(const std::string& name, uint32_t max_len);
+
+// progress_stream — where progress, statistics and the messages of an archive
+// import go: stdout, or stderr while a ProgressToStderr lives. For callers whose
+// stdout carries a result (compose) or belongs to a program using the library.
+std::ostream& progress_stream();
+class ProgressToStderr {
+public:
+    ProgressToStderr();
+    ~ProgressToStderr();
+    ProgressToStderr(const ProgressToStderr&) = delete;
+    ProgressToStderr& operator=(const ProgressToStderr&) = delete;
+
+private:
+    bool previous_;
+};
 
 // print_progress — dynamic progress bar (throttled)
 void print_progress(uint64_t current_bytes, uint64_t total_bytes, const std::string& current_file = "");

@@ -249,7 +249,7 @@ bool ExternalExtractor::test_archive() {
         return false;
     }
     
-    std::cout << "verifying archive integrity: " << path_ << "... " << std::flush;
+    progress_stream() << "verifying archive integrity: " << path_ << "... " << std::flush;
     
     bool success;
     std::string err_out;
@@ -257,7 +257,7 @@ bool ExternalExtractor::test_archive() {
     std::string out = run_command(cmd, success, err_out);
     
     if (success) {
-        std::cout << "OK" << std::endl;
+        progress_stream() << "OK" << std::endl;
         return true;
     } else {
         std::cerr << "ERROR: " << (err_out.empty() ? out : err_out) << std::endl;

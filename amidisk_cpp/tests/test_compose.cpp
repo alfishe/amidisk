@@ -661,7 +661,12 @@ TEST(ComposeArchiveLayer, ATarIsALayer) {
         "layers":[{"name":"games","source":{"archive":"games.tar"},"mount":"Games"},
                   {"name":"over","source":{"folder":"over"}}]}]})",
                                            from_path(base));
+    // stdout belongs to the caller: `compose image` prints a path there for scripts
+    ::testing::internal::CaptureStdout();
     build_image(spec, from_path(base / "a.hdf"));
+    std::cout.flush();
+    std::fflush(stdout);
+    EXPECT_EQ(::testing::internal::GetCapturedStdout(), "");
     auto img = DiskImage::open(from_path(base / "a.hdf"), true);
     Volume* v = img->get_volume("DH0")->mount();
     std::map<std::string, std::string> got;

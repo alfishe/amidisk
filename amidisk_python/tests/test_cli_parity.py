@@ -495,6 +495,10 @@ class Disks(CliParity):
             "create|floppy.adf",
             "create|floppy.adf|--force|--adf|--format|Again|--dostype|ffs",
             "create|tiny.hdf|--size|100K",
+            "create|bad.hdf|--size|4:G",
+            "create|bad.hdf|--size|10MB",
+            "create|bad.hdf|--size|0x100000",
+            "create|number.hdf|--size|1e3K",
             "create|plain.hdf|--size|2M|--format|Plain",
             "create|disk.hdf|--size|16M|--layout|DH0:4M:sfs2:System:boot,DH1:4M:ngfs:Work,DH2:*:ffs:Rest",
             "create|def.hdf|--size|4M|--layout|default",
@@ -753,9 +757,7 @@ class Compose(unittest.TestCase):
                 env=ENV, capture_output=True, timeout=120)
             self.assertNotIn(b"Traceback", proc.stderr, proc.stderr.decode())
             out = normalize(proc.stdout.decode("utf-8", "replace"))
-            results.append((step, proc.returncode, "\n".join(
-                line for line in out.split("\n")   # the archive import's own messages
-                if not line.startswith(("Transferred:", "Total size:", "verifying")))))
+            results.append((step, proc.returncode, out))
         cache = [os.path.join(".amicompose-cache", n)
                  for n in sorted(os.listdir(os.path.join(root, ".amicompose-cache")))]
         for name in ["out.hdf", "flat.hdf"] + cache:

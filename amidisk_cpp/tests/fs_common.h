@@ -119,13 +119,11 @@ import datetime, sys
 sys.path.insert(0, sys.argv[1])
 from amidisk.blkdev import BlockDevice
 from amidisk.fs import sfs, ngfs
-from amidisk.fs.util import EPOCH
+from amidisk.fs import util
 
-class Fixed(datetime.datetime):
-    @classmethod
-    def now(cls, tz=None):
-        return EPOCH + datetime.timedelta(seconds=1000000000)
-sfs.datetime = ngfs.datetime = Fixed
+# the clock of all engines, stopped
+clock = util.fixed_clock(util.EPOCH + datetime.timedelta(seconds=1000000000))
+clock.__enter__()
 
 class Mem(BlockDevice):
     num_blocks, read_only, data = 8192, False, bytearray(8192 * 512)

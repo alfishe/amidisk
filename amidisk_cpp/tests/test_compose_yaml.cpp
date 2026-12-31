@@ -218,6 +218,14 @@ TEST(ComposeYaml, ErrorsCarryLineAndColumn) {
     EXPECT_EQ(error_of("a: [1,\n  [2] 3]\n"), "yaml:2:7: expected ',' or ']'");
 }
 
+TEST(ComposeYaml, SizesInBytes) {
+    const DiskSpec d = parse_descriptor("disk: {size: 16777216}\npartitions:\n- size: 8388608\n", "/", true);
+    EXPECT_EQ(d.size, 16u << 20);
+    EXPECT_EQ(d.partitions[0].size, 8u << 20);
+    EXPECT_THROW(parse_descriptor("disk: {size: -1}\npartitions:\n- label: x\n", "/", true), ComposeError);
+    EXPECT_THROW(parse_descriptor("disk: {size: \"4:G\"}\npartitions:\n- label: x\n", "/", true), ComposeError);
+}
+
 TEST(ComposeYaml, CrLfAndByteOrderMark) {
     EXPECT_EQ(parse_yaml("\xEF\xBB\xBF" "a: 1\r\nb: [x, w]\r\n"), json::parse(R"({"a":1,"b":["x","w"]})"));
 }

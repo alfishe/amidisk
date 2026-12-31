@@ -50,7 +50,9 @@ std::vector<std::string> strs(const json& j, const std::string& key, const std::
 
 uint64_t size_of(const json& j, const std::string& key, const std::string& where) {
     if (!j.contains(key)) return 0;
-    if (j[key].is_number_unsigned()) return j[key].get<uint64_t>();
+    // JSON numbers are unsigned, those of the YAML reader signed
+    if (j[key].is_number_integer() && (j[key].is_number_unsigned() || j[key].get<int64_t>() >= 0))
+        return j[key].get<uint64_t>();
     const std::string s = str(j, key, where);
     if (s == "*" || s.empty()) return 0;
     try {

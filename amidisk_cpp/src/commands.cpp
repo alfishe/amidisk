@@ -391,14 +391,14 @@ int put_tar(Volume& vol, const std::string& tar_path, const std::string& shown,
     options.progress = [total](uint64_t done, const std::string& name) {
         print_progress(done, total, amiga_to_utf8(name));
     };
-    std::cout << "verifying archive integrity: " << shown << "... " << std::flush;
+    progress_stream() << "verifying archive integrity: " << shown << "... " << std::flush;
     try {
         TarExtractor(tar_path).extract_to(nullptr, base);  // nothing is written yet
     } catch (const std::exception& ex) {
-        say(std::string("ERROR: ") + ex.what());
+        progress_stream() << "ERROR: " << ex.what() << "\n";
         return 1;
     }
-    say("OK");
+    progress_stream() << "OK\n";
     const auto start = std::chrono::steady_clock::now();
     const TarStats stats = TarExtractor(tar_path).extract_to(&vol, base, options);
     print_transfer_stats(stats.files, stats.dirs, stats.bytes, seconds_since(start));
@@ -696,6 +696,7 @@ bool put_archive(Volume& vol, const std::string& src, const std::string& path) {
     if (!TarExtractor::is_tar(src) && !starts_with_bytes(src, {0x1F, 0x8B}) &&
         !create_archive_handler(src))
         return false;
+    const ProgressToStderr quiet;   // stdout is the caller's
     CopyOptions options;
     options.bulk = true;
     if (put_into(vol, src, path, options) != 0) throw std::runtime_error("cannot unpack " + src);

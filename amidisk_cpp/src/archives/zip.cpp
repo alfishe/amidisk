@@ -1,4 +1,5 @@
 #include "zip.h"
+#include "cli_util.h"
 #include "inflate.h"
 
 #include <filesystem>
@@ -175,15 +176,15 @@ std::vector<uint8_t> ZipHandler::extract(const ArchiveEntry& entry) {
 }
 
 bool ZipHandler::test_archive() {
-    std::cout << "verifying archive integrity: " << path_ << "... " << std::flush;
+    progress_stream() << "verifying archive integrity: " << path_ << "... " << std::flush;
     try {
         for (const auto& e : list())
             if (!e.isdir) extract(e);
     } catch (const std::exception& ex) {
-        std::cout << "ERROR: " << ex.what() << std::endl;
+        progress_stream() << "ERROR: " << ex.what() << std::endl;
         return false;
     }
-    std::cout << "OK" << std::endl;
+    progress_stream() << "OK" << std::endl;
     return true;
 }
 

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "cli_util.h"
 #include "fs/util.h"
 #include <chrono>
 #include <ctime>
@@ -170,4 +171,17 @@ TEST_F(HashTest, IntlCharacters) {
     EXPECT_TRUE(names_equal(lower, upper, true));
     // Without intl, they should not be equal
     EXPECT_FALSE(names_equal(lower, upper, false));
+}
+
+TEST(SizeText, NumbersWithASuffix) {
+    EXPECT_EQ(parse_size("512"), 512u);
+    EXPECT_EQ(parse_size(" 10M "), 10u << 20);
+    EXPECT_EQ(parse_size("1.5g"), 3ull << 29);
+    EXPECT_EQ(parse_size("64 K"), 65536u);
+    EXPECT_EQ(parse_size("1e3k"), 1024000u);
+}
+
+TEST(SizeText, AnythingElseIsAnError) {
+    for (const char* text : {"", "M", "4:G", "4~G", "4-", "1G/", "10MB", "x", "-1M", "nan", "inf", "0x10"})
+        EXPECT_THROW(parse_size(text), std::invalid_argument) << text;
 }
